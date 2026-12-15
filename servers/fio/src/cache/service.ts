@@ -527,7 +527,7 @@ export class Transactions extends Context.Service<Transactions, TransactionsShap
  */
 export const makeCachedData = Effect.fn("CachedData.make")(function* () {
   const store = yield* makeCacheStore();
-  return { binding: store.binding, renameBinding: store.renameBinding, purgeTokens: store.purgeTokens };
+  return { account: store.account, binding: store.binding, renameBinding: store.renameBinding, purgeTokens: store.purgeTokens };
 });
 
 /** What startup runs for each token (and for a token added at runtime): the full startup sync, or only an interrupted job. */

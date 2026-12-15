@@ -44,13 +44,25 @@ export const AdminLive = (
 ): Layer.Layer<
   never,
   never,
-  HttpRouter.HttpRouter | SqlClient.SqlClient | Accounts | AdminPassword | AppConfig | FioApi | Transactions | PaymentControls
+  | HttpRouter.HttpRouter
+  | SqlClient.SqlClient
+  | Accounts
+  | AdminPassword
+  | AppConfig
+  | FioApi
+  | Transactions
+  | PaymentControls
 > =>
-  CoreAdminLive(
-    settings,
-    FIO_ADMIN,
-    Effect.all([makeAccountsTab(settings.dataKey), makePaymentsTab(), makeSubscriptionsTab()]),
-  ).pipe(Layer.provide(Accounts.resources));
+  Layer.unwrap(
+    Effect.gen(function* () {
+      const accounts = yield* makeAccountsTab(settings.dataKey);
+      return CoreAdminLive(
+        settings,
+        FIO_ADMIN,
+        Effect.all([Effect.succeed(accounts), makePaymentsTab(), makeSubscriptionsTab()]),
+      ).pipe(Layer.provide(Accounts.resources));
+    }),
+  );
 
 /** The changed admin password's hash, as the `admin_password_hash` setting. */
 const passwordStore = Effect.map(makeSettingsStore(), settingsPasswordStore);
