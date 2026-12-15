@@ -57,7 +57,7 @@ const setup = Effect.fnUntraced(function* () {
       fetchedAt: NOW,
       statement: { ...STATEMENT, transactions: rows, transactionCount: rows.length },
     });
-  return { tools, store, sent, accounts, targets, commit, deliver: Effect.all(worker.dispatchers) };
+  return { tools, store, sent, accounts, targets, commit, cache, deliver: Effect.all(worker.dispatchers) };
 });
 
 const configured = (env: Record<string, string>) =>
@@ -147,6 +147,52 @@ describe("transaction subscriptions", () => {
     }).pipe(Effect.provide(Layer.merge(memoryDatabase(SERVER_MIGRATIONS), LocalPrincipalLive))),
   );
 
+  it.effect("delivers once across distinct tokens for one bank account in either sync order", () =>
+    Effect.gen(function* () {
+      const { tools, accounts, cache, commit, sent, deliver } = yield* setup();
+      const other = toAccount(
+        { name: "Business pay", token: Redacted.make("other"), accountNumber: undefined, currency: undefined },
+        "pay",
+      );
+      yield* accounts.replace([business("original"), other]);
+      const viaOther = (movement: typeof old, accountId = STATEMENT.info.accountId) =>
+        cache.commit({
+          accountName: other.name,
+          tokenFingerprint: other.tokenFingerprint,
+          fetchedAt: NOW,
+          statement: { ...STATEMENT, info: { ...STATEMENT.info, accountId }, transactions: [movement], transactionCount: 1 },
+        });
+      yield* tools.create_transaction_subscription({ account: "Business", target: "routine" });
+      yield* viaOther(old);
+      yield* deliver;
+      assert.isEmpty(sent); // Business is not yet verified.
+      yield* commit(old);
+      yield* deliver;
+      assert.lengthOf(sent, 1);
+      const second = tx(2, TODAY, 25);
+      yield* viaOther(second);
+      yield* deliver;
+      assert.lengthOf(sent, 2); // No need to wait for the Business sync.
+      yield* commit(second);
+      const third = tx(3, TODAY, 40);
+      yield* commit(third);
+      yield* viaOther(third);
+      yield* viaOther(tx(4, TODAY, 75), "99999");
+      yield* deliver;
+      assert.deepStrictEqual(
+        sent.map((body) => {
+          const event = JSON.parse(body);
+          return [event.account, event.transaction.id];
+        }),
+        [
+          ["Business", 1],
+          ["Business", 2],
+          ["Business", 3],
+        ],
+      );
+    }).pipe(Effect.provide(Layer.merge(memoryDatabase(SERVER_MIGRATIONS), LocalPrincipalLive))),
+  );
+
   it.effect("rolls back the cache when enqueue fails and retries on the next write", () =>
     Effect.gen(function* () {
       const { tools, commit, deliver, sent } = yield* setup();
@@ -181,6 +227,8 @@ describe("transaction subscriptions", () => {
       yield* tools.test_transaction_subscription(args);
       assert.isTrue(JSON.parse(sent[0] ?? "").test);
       yield* tools.update_transaction_subscription({ ...args, enabled: true });
+      // Re-import after eviction must still skip the arrival from the paused period.
+      yield* (yield* SqlClient.SqlClient)`DELETE FROM transactions`;
       yield* commit(old, tx(2, TODAY, 50));
       assert.strictEqual((yield* store.list())[0]?.pending, 1);
       yield* accounts.replace([business("replacement")]);

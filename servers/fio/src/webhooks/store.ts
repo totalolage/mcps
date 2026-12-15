@@ -395,13 +395,15 @@ export const makeWebhookStore = Effect.fn("WebhookStore.make")(function* () {
     );
   });
 
-  const cachedIds = Effect.fn("WebhookStore.cachedIds")(function* (accountKey: string, ids: readonly number[]) {
-    const rows = yield* sql<{ movement_id: number }>`SELECT movement_id FROM transactions WHERE account_key=${accountKey}
-      AND movement_id IN (SELECT value FROM json_each(${JSON.stringify(ids)}))`;
+  const seenIds = Effect.fn("WebhookStore.seenIds")(function* (sub: Subscription, ids: readonly number[]) {
+    const rows = yield* sql<{ movement_id: number }>`
+      SELECT movement_id FROM fio_webhook_events WHERE subscription_id = ${sub.id}
+        AND movement_id IN (SELECT value FROM json_each(${JSON.stringify(ids)}))
+    `;
     return new Set(rows.map((r) => r.movement_id));
   });
 
-  return { cachedIds, list, create, update, remove, ingest, due, finish, history, redeliver };
+  return { seenIds, list, create, update, remove, ingest, due, finish, history, redeliver };
 });
 
 export type WebhookStore = Effect.Success<ReturnType<typeof makeWebhookStore>>;

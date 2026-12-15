@@ -2,7 +2,7 @@ import { Clock, Effect, Result, Schedule } from "effect";
 import type { Account, AccountsShape } from "../accounts.js";
 import { pragueDateOf } from "../cache/dates.js";
 import { type CacheSealing, openValue, sealValue } from "../cache/encryption.js";
-import type { CommitInput } from "../cache/store.js";
+import type { CommitContext, CommitInput } from "../cache/store.js";
 import type { Transaction } from "../statement.js";
 import { matches, payload, statementBalances, testPayload } from "./model.js";
 import type { Subscription, WebhookStore } from "./store.js";
@@ -33,29 +33,33 @@ export const sendTest = Effect.fn("Webhooks.test")(function* (
 
 export function makeWorker(store: WebhookStore, targets: readonly Target[], accounts: AccountsShape, sealing: CacheSealing) {
   // Runs on the same connection and transaction as the cache upsert. No network I/O here.
-  const onCommit = Effect.fn("Webhooks.onCommit")(function* (input: CommitInput, accountKey: string) {
-    // A single sync job serves all configured names for the same token.
-    const current = (yield* accounts.list).filter(a => a.tokenFingerprint === input.tokenFingerprint);
-    const subs = (yield* store.list()).filter(s => s.enabled && s.fingerprint === input.tokenFingerprint);
+  const onCommit = Effect.fn("Webhooks.onCommit")(function* (input: CommitInput, context: CommitContext) {
+    const current = yield* accounts.list;
+    const subs = (yield* store.list()).filter((s) => s.enabled && context.fingerprints.has(s.fingerprint));
     if (!subs.length) return;
     const rows = input.statement.transactions.filter(
       (tx): tx is Transaction & { id: number; date: string } =>
         tx.date !== null && tx.id !== null && Number.isSafeInteger(tx.id) && tx.id > 0,
     );
-    const cached = yield* store.cachedIds(
-      accountKey,
-      rows.map((tx) => tx.id),
-    );
-    const fresh = rows.filter((tx) => !cached.has(tx.id));
-    if (!fresh.length) return;
     const balances = statementBalances(input.statement);
     const now = yield* Clock.currentTimeMillis;
     for (const sub of subs) {
-      const account = current.find(a => belongsTo(sub, a));
+      const account = current.find((a) => belongsTo(sub, a));
       if (!account) continue;
       const start = pragueDateOf(sub.createdAt);
+      // A token may only become bound after another token cached the movement.
+      // Consider those arrivals when this token confirms them, without replaying older cache rows.
+      const candidates = rows.filter((tx) => {
+        const firstSeen = context.firstSeen.get(tx.id);
+        return tx.date >= start && (firstSeen === undefined || firstSeen >= sub.createdAt);
+      });
+      if (!candidates.length) continue;
+      const seen = yield* store.seenIds(
+        sub,
+        candidates.map((tx) => tx.id),
+      );
       const movements = yield* Effect.forEach(
-        fresh.filter((tx) => tx.date >= start),
+        candidates.filter((tx) => !seen.has(tx.id)),
         Effect.fnUntraced(function* (tx) {
           const body = matches(sub.filter, tx) ? payload(sub.id, account.name, balances, tx) : null;
           const encoded =
