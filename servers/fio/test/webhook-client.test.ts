@@ -114,6 +114,55 @@ it("rejects unsafe and malformed destination settings without reflecting the cre
   }
 });
 
+it("persists signatureScheme, applies it to deliveries and lets update rotate it without a new URL", async () => {
+  const client = await connect();
+  const created = await call(client, create, { endpoint: { ...endpoint, signatureScheme: "stripe" } });
+  expect(created.isError).not.toBe(true);
+
+  const store = await server.sql(makeWebhookStore());
+  const [sub] = await server.sql(store.list());
+  const id = sub!.id;
+  const originalTarget = sub!.target;
+
+  // The stored sealed blob must not expose the scheme as plaintext.
+  expect(JSON.stringify(sub)).not.toContain("stripe");
+  expect(JSON.stringify(sub)).not.toContain(endpoint.signingSecret);
+
+  const request = vi.spyOn(nodeEndpointTransport, "request").mockImplementation(() => {
+    throw new Error("offline");
+  });
+
+  const now = server.clock.currentTimeMillisUnsafe();
+  await server.sql(store.ingest(sub!, [{ id: 7, body: JSON.stringify({ deliveryId: `${id}:7` }) }], now));
+  const worker = makeWorker(store, [], server.accounts(), { encrypt: false, dataKey: DATA_KEY });
+  await server.sql(Effect.all(worker.dispatchers));
+  expect(request).toHaveBeenCalledOnce();
+  expect(request.mock.calls[0]?.[0].headers).toMatchObject({
+    authorization: "Bearer private-bearer",
+    "webhook-id": `${id}:7`,
+    "webhook-signature": expect.stringMatching(/^t=\d+,v1=[0-9a-f]{64}$/),
+  });
+
+  // Rotating the scheme on the same URL keeps the destination identity but changes the signature format.
+  expect((await call(client, update, { id, endpoint: { ...endpoint, signatureScheme: "standard" } })).isError).not.toBe(
+    true,
+  );
+  const [rotated] = await server.sql(store.list());
+  expect(rotated?.target).toBe(originalTarget);
+  server.clock.advance(31000);
+  await server.sql(store.ingest(rotated!, [{ id: 8, body: JSON.stringify({ deliveryId: `${id}:8` }) }], now + 31000));
+  await server.sql(Effect.all(worker.dispatchers));
+  const lastHeaders = request.mock.calls.at(-1)?.[0].headers as Record<string, string> | undefined;
+  expect(lastHeaders?.["webhook-signature"]).toMatch(/^v1,/);
+
+  // An invalid signatureScheme is refused without reflecting the credentials.
+  const rejected = await call(client, create, {
+    endpoint: { ...endpoint, signatureScheme: "custom" },
+  }).catch((error: Error) => ({ isError: true, message: error.message }));
+  expect(rejected.isError).toBe(true);
+  expect(JSON.stringify([rejected, server.logs])).not.toContain(endpoint.signingSecret);
+});
+
 it("yields after the first failed send per client endpoint without holding up another queue", async () => {
   const client = await connect();
   const store = await server.sql(makeWebhookStore());

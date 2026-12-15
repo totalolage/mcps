@@ -7,25 +7,42 @@ import { Clock, Effect, Predicate, Schema } from "effect";
 import type { DeliveryErrorReason, DeliveryResult, Target } from "./targets.js";
 
 /**
- * Client-defined HTTPS webhook endpoints signed per Standard Webhooks v1.
+ * Client-defined HTTPS webhook endpoints signed per Standard Webhooks v1 by default,
+ * or in the Stripe-compatible `t=<unix>,v1=<hex>` format when `signatureScheme`
+ * is `"stripe"`.
  *
- * Every attempt signs `${webhook-id}.${webhook-timestamp}.${body}` with
+ * Standard scheme: signs `${webhook-id}.${webhook-timestamp}.${body}` with
  * HMAC-SHA256 under the base64 key of a `whsec_` secret and sends exactly the
- * signed bytes. Endpoints may only reach public addresses: IP literals are
+ * signed bytes. Stripe scheme: signs `${webhook-timestamp}.${body}` keyed with
+ * the raw UTF-8 bytes of the full stored `whsec_` string and emits the hex MAC
+ * under `webhook-signature: t=<ts>,v1=<hex>`. Both schemes still send the exact
+ * JSON bytes. Endpoints may only reach public addresses: IP literals are
  * checked when validated and DNS answers are checked and pinned at connection
- * time. The URL, signing secret and
- * bearer token stay inside the closure of the returned Target and never appear
- * in its fields, logs, errors or traces.
+ * time. The URL, signing secret and bearer token stay inside the closure of
+ * the returned Target and never appear in its fields, logs, errors or traces.
  */
+
+/** Which header format the endpoint receiver expects. */
+export type SignatureScheme = "standard" | "stripe";
+
+const isSignatureScheme = (value: unknown): value is SignatureScheme =>
+  value === "standard" || value === "stripe";
+
+/** Normalizes a stored scheme: default to "standard" when absent, undefined when present but invalid. */
+const resolveScheme = (value: unknown): SignatureScheme | undefined => {
+  if (value === undefined) return "standard";
+  return isSignatureScheme(value) ? value : undefined;
+};
 
 /** Client-supplied endpoint configuration. Validate with `validEndpoint` before use. */
 export interface Endpoint {
   readonly url: string;
   readonly signingSecret: string;
   readonly bearerToken?: string | undefined;
+  readonly signatureScheme?: SignatureScheme | undefined;
 }
 
-const ENDPOINT_KEYS: ReadonlySet<string> = new Set(["url", "signingSecret", "bearerToken"]);
+const ENDPOINT_KEYS: ReadonlySet<string> = new Set(["url", "signingSecret", "bearerToken", "signatureScheme"]);
 export const WEBHOOK_TIMEOUT_MS = 10_000;
 const MAX_URL_LENGTH = 2048;
 const MAX_BEARER_LENGTH = 4096;
@@ -140,8 +157,9 @@ const validBearerToken = (value: unknown): boolean =>
   value === undefined || (Predicate.isString(value) && value.length <= MAX_BEARER_LENGTH && HEADER_TOKEN.test(value));
 
 /**
- * Strictly validates an endpoint: only the keys url, signingSecret and bearerToken;
- * a public https URL; a `whsec_` base64 key of 24 to 64 bytes; an optional header-safe bearer token.
+ * Strictly validates an endpoint: only the keys url, signingSecret, bearerToken and signatureScheme;
+ * a public https URL; a `whsec_` base64 key of 24 to 64 bytes; an optional header-safe bearer token;
+ * an optional signatureScheme of "standard" (default) or "stripe".
  */
 export function validEndpoint(value: unknown): value is Endpoint {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
@@ -151,41 +169,72 @@ export function validEndpoint(value: unknown): value is Endpoint {
   const keys = Object.keys(value);
   if (keys.some((key) => !ENDPOINT_KEYS.has(key))) return false;
   const record = value as Record<string, unknown>;
-  const { url, signingSecret, bearerToken } = record;
+  const { url, signingSecret, bearerToken, signatureScheme } = record;
   return (
     Predicate.isString(url) &&
     parseEndpointUrl(url) !== undefined &&
     Predicate.isString(signingSecret) &&
     decodeSigningKey(signingSecret) !== undefined &&
-    bearerToken !== signingSecret && validBearerToken(bearerToken)
+    bearerToken !== signingSecret && validBearerToken(bearerToken) &&
+    (signatureScheme === undefined || isSignatureScheme(signatureScheme))
   );
 }
 
-const sign = (key: Buffer, deliveryId: string, timestamp: number, body: Uint8Array): string =>
+const standardSignature = (key: Buffer, deliveryId: string, timestamp: number, body: Uint8Array): string =>
   `v1,${createHmac("sha256", key).update(`${deliveryId}.${timestamp}.`, "utf8").update(body).digest("base64")}`;
 
-const signedHeaders = (key: Buffer, deliveryId: string, body: Uint8Array, timestamp: number) => {
+const stripeSignature = (secret: string, timestamp: number, body: Uint8Array): string => {
+  const mac = createHmac("sha256", Buffer.from(secret, "utf8"))
+    .update(`${timestamp}.`, "utf8")
+    .update(body)
+    .digest("hex");
+  return `t=${timestamp},v1=${mac}`;
+};
+
+const signedHeaders = (
+  signingSecret: string,
+  key: Buffer,
+  deliveryId: string,
+  body: Uint8Array,
+  timestamp: number,
+  scheme: SignatureScheme,
+) => {
   const seconds = Math.trunc(timestamp);
+  const signature =
+    scheme === "stripe"
+      ? stripeSignature(signingSecret, seconds, body)
+      : standardSignature(key, deliveryId, seconds, body);
   return {
     "webhook-id": deliveryId,
     "webhook-timestamp": String(seconds),
-    "webhook-signature": sign(key, deliveryId, seconds, body),
+    "webhook-signature": signature,
   };
 };
 
 /**
- * Standard Webhooks v1 headers for `body` (signed as its UTF-8 bytes) at `timestamp`
- * (Unix seconds). The caller must send exactly those bytes and pass a secret accepted by
- * `validEndpoint`; invalid keys yield no headers and must stop delivery.
+ * Signature headers for `body` (signed as its UTF-8 bytes) at `timestamp` (Unix seconds).
+ *
+ * `scheme` defaults to `"standard"`: Standard Webhooks v1 over
+ * `${webhook-id}.${webhook-timestamp}.${body}`, HMAC-SHA256 under the base64-decoded
+ * `whsec_` key, emitted as `webhook-signature: v1,<base64>`.
+ *
+ * `scheme: "stripe"`: HMAC-SHA256 of `${webhook-timestamp}.${body}` keyed with the raw
+ * UTF-8 bytes of the full stored `whsec_` string, emitted as `webhook-signature:
+ * t=<unix>,v1=<hex>`. `webhook-id` and `webhook-timestamp` are still included for
+ * idempotency and debugging, but the receiver only needs `webhook-signature` to verify.
+ *
+ * The caller must send exactly those bytes and pass a secret accepted by `validEndpoint`;
+ * invalid secrets yield no headers and must stop delivery.
  */
 export function signatureHeaders(
   signingSecret: string,
   deliveryId: string,
   body: string,
   timestamp: number,
+  scheme: SignatureScheme = "standard",
 ): Record<string, string> | undefined {
   const key = decodeSigningKey(signingSecret);
-  return key && signedHeaders(key, deliveryId, Buffer.from(body, "utf8"), timestamp);
+  return key && signedHeaders(signingSecret, key, deliveryId, Buffer.from(body, "utf8"), timestamp, scheme);
 }
 
 /** dns.lookup with `all: true`, injectable for tests. */
@@ -357,19 +406,22 @@ export function makeEndpointTarget(
   transport: EndpointTransport = nodeEndpointTransport,
 ): Target {
   const url = Predicate.isString(endpoint.url) ? parseEndpointUrl(endpoint.url) : undefined;
-  const key = Predicate.isString(endpoint.signingSecret) ? decodeSigningKey(endpoint.signingSecret) : undefined;
+  const signingSecret = Predicate.isString(endpoint.signingSecret) ? endpoint.signingSecret : "";
+  const key = signingSecret ? decodeSigningKey(signingSecret) : undefined;
   const bearer = endpoint.bearerToken;
   const bearerOk = bearer !== endpoint.signingSecret && validBearerToken(bearer);
+  const scheme: SignatureScheme | undefined = resolveScheme(endpoint.signatureScheme);
   const accounts = Object.freeze([account]);
 
   const deliver = Effect.fnUntraced(function* (body: string) {
     const deliveryId = yield* parseDeliveryId(body);
     if (url === undefined) return yield* new DeliveryFailure({ reason: "transport_error" });
-    if (key === undefined || !bearerOk) return yield* new DeliveryFailure({ reason: "secret_unavailable" });
+    if (key === undefined || !bearerOk || scheme === undefined)
+      return yield* new DeliveryFailure({ reason: "secret_unavailable" });
     const bytes = Buffer.from(body, "utf8");
     const timestamp = Math.floor((yield* Clock.currentTimeMillis) / 1000);
     const headers: Record<string, string> = {
-      ...signedHeaders(key, deliveryId, bytes, timestamp),
+      ...signedHeaders(signingSecret, key, deliveryId, bytes, timestamp, scheme),
       "idempotency-key": deliveryId,
       "content-type": "application/json",
       "content-length": String(bytes.length),
