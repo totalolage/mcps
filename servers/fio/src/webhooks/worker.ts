@@ -49,9 +49,12 @@ export function makeWorker(store: WebhookStore, targets: readonly Target[], acco
       const start = pragueDateOf(sub.createdAt);
       // A token may only become bound after another token cached the movement.
       // Consider those arrivals when this token confirms them, without replaying older cache rows.
+      const pauses = yield* store.pauses(sub);
       const candidates = rows.filter((tx) => {
         const firstSeen = context.firstSeen.get(tx.id);
-        return tx.date >= start && (firstSeen === undefined || firstSeen >= sub.createdAt);
+        if (tx.date < start) return false;
+        if (firstSeen === undefined) return true;
+        return firstSeen >= sub.createdAt && !pauses.some((p) => firstSeen >= p.paused_at && firstSeen <= p.resumed_at);
       });
       if (!candidates.length) continue;
       const seen = yield* store.seenIds(

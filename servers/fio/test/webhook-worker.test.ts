@@ -29,7 +29,7 @@ const setup = Effect.fnUntraced(function* () {
   const targets = [
     {
       name: "routine",
-      accounts: ["Business"],
+      accounts: ["Business", "Business pay"],
       sendDetailed: (body: string) =>
         Effect.sync(() => {
           sent.push(body);
@@ -191,6 +191,46 @@ describe("transaction subscriptions", () => {
         ],
       );
     }).pipe(Effect.provide(Layer.merge(memoryDatabase(SERVER_MIGRATIONS), LocalPrincipalLive))),
+  );
+
+  it.effect("late verification excludes pre-creation and paused arrivals while preserving active windows", () =>
+    Effect.gen(function* () {
+      const { accounts, cache, commit, store, deliver, sent } = yield* setup();
+      const other = toAccount(
+        { name: "Business pay", token: Redacted.make("other"), accountNumber: undefined, currency: undefined },
+        "pay",
+      );
+      yield* accounts.replace([business("original"), other]);
+      const rows = [1, 2, 3, 4, 5].map((id) => tx(id, TODAY, 25));
+      const viaOther = (index: number) =>
+        cache.commit({
+          accountName: other.name,
+          tokenFingerprint: other.tokenFingerprint,
+          fetchedAt: NOW + index * 100,
+          statement: { ...STATEMENT, transactions: [rows[index]!], transactionCount: 1 },
+        });
+      yield* viaOther(0);
+      const sub = yield* store.create(business("original"), "routine", {}, true, NOW + 50);
+      yield* store.create(other, "routine", {}, true, NOW + 51);
+      yield* viaOther(1);
+      yield* setNow(NOW + 150);
+      yield* store.update(sub, sub.target, {}, false);
+      yield* viaOther(2);
+      yield* setNow(NOW + 250);
+      yield* store.update((yield* store.list())[0]!, sub.target, {}, true);
+      yield* viaOther(3);
+      yield* setNow(NOW + 350);
+      yield* store.update((yield* store.list())[0]!, sub.target, {}, false);
+      yield* viaOther(4);
+      yield* setNow(NOW + 450);
+      yield* store.update((yield* store.list())[0]!, sub.target, {}, true);
+      yield* commit(...rows, tx(6, TODAY, 25));
+      yield* deliver;
+      const ids = (name: string) => sent.map((body) => JSON.parse(body))
+        .filter((event) => event.account === name).map((event) => event.transaction.id).sort();
+      assert.deepStrictEqual(ids("Business"), [2, 4, 6]);
+      assert.deepStrictEqual(ids("Business pay"), [2, 3, 4, 5, 6]);
+    }).pipe(Effect.provide(memoryDatabase(SERVER_MIGRATIONS))),
   );
 
   it.effect("rolls back the cache when enqueue fails and retries on the next write", () =>

@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { Effect } from "effect";
+import { Clock, Effect } from "effect";
 import { SqlClient } from "effect/sql";
 import type { Account } from "../accounts.js";
 import { pragueDateOf } from "../cache/dates.js";
@@ -157,6 +157,16 @@ export const WEBHOOK_MIGRATIONS = {
     )`;
     yield* sql`CREATE INDEX fio_webhook_attempt_event ON fio_webhook_attempts(subscription_id,movement_id,id)`;
   }),
+  "0015_webhook_pauses": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`CREATE TABLE fio_webhook_pauses (
+      subscription_id TEXT NOT NULL REFERENCES fio_webhook_subscriptions(id) ON DELETE CASCADE,
+      revision INTEGER NOT NULL, paused_at INTEGER NOT NULL, resumed_at INTEGER,
+      PRIMARY KEY (subscription_id, revision)
+    )`;
+    yield* sql`INSERT INTO fio_webhook_pauses (subscription_id, revision, paused_at)
+      SELECT id, revision, created_at FROM fio_webhook_subscriptions WHERE enabled = 0`;
+  }),
 };
 
 /**
@@ -211,6 +221,8 @@ export const makeWebhookStore = Effect.fn("WebhookStore.make")(function* () {
           revision: 0,
           created_at: now,
         })}`;
+        if (!enabled)
+          yield* sql`INSERT INTO fio_webhook_pauses (subscription_id, revision, paused_at) VALUES (${id}, 0, ${now})`;
         yield* baseline(id, account.tokenFingerprint, now);
       }),
     );
@@ -251,8 +263,19 @@ export const makeWebhookStore = Effect.fn("WebhookStore.make")(function* () {
         ))
       RETURNING id
     `;
-        if (rows.length && enabled && !sub.enabled) yield* baseline(sub.id, sub.fingerprint, sub.createdAt);
-        return rows.length > 0;
+        if (!rows.length) return false;
+        if (enabled !== sub.enabled) {
+          const now = yield* Clock.currentTimeMillis;
+          if (enabled) {
+            yield* sql`UPDATE fio_webhook_pauses SET resumed_at = ${now}
+              WHERE subscription_id = ${sub.id} AND resumed_at IS NULL`;
+            yield* baseline(sub.id, sub.fingerprint, sub.createdAt);
+          } else {
+            yield* sql`INSERT INTO fio_webhook_pauses (subscription_id, revision, paused_at)
+              VALUES (${sub.id}, ${sub.revision + 1}, ${now})`;
+          }
+        }
+        return true;
       }),
     );
   });
@@ -266,6 +289,7 @@ export const makeWebhookStore = Effect.fn("WebhookStore.make")(function* () {
         `;
         if (rows.length === 0) return false;
         // Explicit, as foreign keys may be off on this connection.
+        yield* sql`DELETE FROM fio_webhook_pauses WHERE subscription_id = ${sub.id}`;
         yield* sql`DELETE FROM fio_webhook_attempts WHERE subscription_id = ${sub.id}`;
         yield* sql`DELETE FROM fio_webhook_events WHERE subscription_id = ${sub.id}`;
         return true;
@@ -403,7 +427,13 @@ export const makeWebhookStore = Effect.fn("WebhookStore.make")(function* () {
     return new Set(rows.map((r) => r.movement_id));
   });
 
-  return { seenIds, list, create, update, remove, ingest, due, finish, history, redeliver };
+  // Until a token is verified we cannot associate its rule with a bank account at resume.
+  const pauses = (sub: Subscription) => sql<{ paused_at: number; resumed_at: number }>`
+    SELECT paused_at, resumed_at FROM fio_webhook_pauses
+    WHERE subscription_id = ${sub.id} AND resumed_at IS NOT NULL
+  `;
+
+  return { pauses, seenIds, list, create, update, remove, ingest, due, finish, history, redeliver };
 });
 
 export type WebhookStore = Effect.Success<ReturnType<typeof makeWebhookStore>>;

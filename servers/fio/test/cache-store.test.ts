@@ -97,6 +97,7 @@ describe("cache database", () => {
           [12, "retire_held_payments"],
           [13, "transaction_webhooks"],
           [14, "webhook_history"],
+          [15, "webhook_pauses"],
         ]);
         const store = yield* makeCacheStore();
         const pending = (fp: string) => Effect.map(store.syncState(fp), (state) => state.pending);
