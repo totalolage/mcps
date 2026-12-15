@@ -100,7 +100,6 @@ Names are trimmed and must be 1–64 Unicode code points with no control, format
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `FIO_MCP_WEBHOOK_POLL_SECONDS` | `120` | Seconds between webhook polling rounds. Minimum 60, and the worker always waits at least twice the configured rate-limit interval. |
 | `FIO_MCP_WEBHOOK_TARGETS` | unset | Operator-approved HTTPS destinations, allowed account names and bearer secret references. See [Transaction webhooks](docs/transaction-webhooks.md). |
 | `FIO_MCP_MARKER_TOOLS` | `enabled` | `disabled` removes `get_new_transactions` and `set_download_marker`, the two tools that move the token's server-side download marker. Over HTTP they are no longer listed and a call answers "You don't have permissions to do that."; over stdio they are not registered at all. Any other value stops the start. |
 
@@ -259,7 +258,7 @@ The server polls Fio's read-only `/periods` endpoint for today and the previous 
 
 ## Transaction webhooks
 
-For delivery while no MCP client is connected, configure [transaction webhooks](docs/transaction-webhooks.md). The running server polls booked movements without moving the download marker. It persists subscriptions, movement IDs and pending deliveries in SQLite. The tools are available only when the operator configures a target.
+For delivery while no MCP client is connected, configure [transaction webhooks](docs/transaction-webhooks.md). Existing cache writes queue matching movements in SQLite. Notification timing follows the existing sync schedule. Enable the cache and keep the server running for automatic delivery and retries. The tools are available only when the operator configures a target.
 
 Use `list_transaction_subscriptions` to discover target names and check delivery status. Use `create_transaction_subscription`, `update_transaction_subscription`, `test_transaction_subscription` and `delete_transaction_subscription` to manage the account’s subscriptions. Receivers must deduplicate by `deliveryId` and ignore `test: true` for real actions.
 
@@ -301,7 +300,7 @@ It deletes rows whose Prague date is before that day and prints how many. A cut-
 
 FIO allows **one request per token every 30 seconds**, for any operation, and answers HTTP 409 otherwise.
 
-Each active webhook token normally uses one background request every two minutes, leaving three of four 30-second slots for other work. Rules with different catch-up dates need separate requests. Cache sync, MCP payment events and other programs sharing the same token also consume slots. Increase `FIO_MCP_WEBHOOK_POLL_SECONDS` if interactive calls often have to wait. A call just after a poll can still exceed the interactive wait budget.
+Transaction webhooks make **zero additional Fio requests**. They never touch the download marker. Existing cache sync, interactive reads and MCP payment event subscriptions keep their usual request budgets.
 
 - Each token has one dispatcher with two FIFO queues. Tool calls (interactive) go before cache sync requests (background), so a long backfill never sits ahead of your question. Request starts are at least `FIO_RATE_LIMIT_INTERVAL_MS` apart. Accounts that share a token share the dispatcher, and so do all MCP sessions of one server process.
 - Steady tool calls cannot starve sync. The next sync request in line takes the next slot once 2 tool calls have started ahead of it or it has waited two intervals (60 s by default), whichever comes first. Both count from its arrival or the previous sync request's start, whichever is later, so with the default interval it starts within about 90 s unless a 409 blocks the token. A tool call whose slot it takes gets the slot after, or fails fast if that is past its budget.
@@ -487,6 +486,7 @@ With OAuth over HTTP, `https://<host>/admin` manages the server. It has these pa
 - **Accounts** (`/admin`): add an account (name, FIO token, optionally account number and currency), rename it, replace its token, remove it, and test its token. Tokens go into a write-only password field and are shown only as their last four characters. The token test makes one read-only FIO call (`lastStatement`, the latest statement's number), which never moves the `last` download marker; it goes through the token's rate limiter like a tool call, so a second test within 30 s answers "Rate limited" at once. A passed test shows that FIO accepts the token for reading, not whether it may submit payment orders. Removing asks whether to keep the account's cached transactions (the default; they are used again if the same token or bank account comes back) or delete them. Deleting covers the bank accounts that any token the account has had is linked to, including tokens it replaced. It keeps a bank account when another account has or had a token for it, the same token included (another account using the same token keeps what that token cached, and the rest is still deleted); the confirmation names that account. The server has recorded each account's tokens since the upgrade that added token history, starting from the token each account had then. Cached bank accounts that no configured account's token is linked to are left alone, and the confirmation counts them without giving a reason, because several things lead there: for example data cached only under a token an account replaced before that upgrade, data kept when an account was removed, or data downloaded by a token that FIO later reported for a different bank account.
 - **Connected clients** (`/admin/clients`): every registered OAuth client with its redirect URIs, registration and last authorization, and its live authorizations: scopes, accounts by their current name (tokens replaced or removed since are counted, not named), when it was authorized and when it last used `/mcp` (to the minute). Revoke one authorization, remove a client with all its tokens, or revoke everything.
 - **Admin password** (`/admin/password`): see [Admin password](#admin-password).
+- **Subscriptions** (`/admin/subscriptions`) shows transaction filters, destination names and delivery status. Pause, resume, test or delete a rule, inspect payloads and attempts, or request redelivery.
 - **Payments** (`/admin/payments`): the [payment audit log](#payment-audit-log).
 
 Names follow the same rules as `FIO_ACCOUNTS`: trimmed, 1–64 code points, no control, format or line-separator characters, unique ignoring case. Error messages name the field and rule, never the value.

@@ -15,7 +15,8 @@ const account = toAccount(
   "acct_1",
 );
 const filter: Filter = { direction: "credit" };
-const DAY = "2026-12-01";
+const failed = { ok: false, status: 503, error: "http_status" };
+const success = { ok: true, status: 204, error: null };
 const T0 = 1_000_000;
 
 const openStore = makeWebhookStore();
@@ -28,18 +29,16 @@ const memory = <A, E, R>(use: (store: WebhookStore) => Effect.Effect<A, E, R>) =
   openStore.pipe(Effect.flatMap(use), Effect.provide(memoryDatabase(SERVER_MIGRATIONS)), Effect.scoped);
 
 describe("webhook store", () => {
-  it.effect("dedupes baseline and ingested movements across a restart", () =>
+  it.effect("dedupes ingested movements across a restart", () =>
     Effect.gen(function* () {
       const file = join(mkdtempSync(join(tmpdir(), "fio-webhooks-")), "fio.sqlite");
       const id = yield* withFile(file, (store) =>
         Effect.gen(function* () {
-          const sub = yield* store.create(account, "target-a", filter, true, DAY, [1, 2], T0);
+          const sub = yield* store.create(account, "target-a", filter, true, T0);
           assert.isTrue(
             yield* store.ingest(
               sub,
-              "2026-12-02",
               [
-                { id: 1, body: "one" },
                 { id: 3, body: "three" },
                 { id: 4, body: null },
               ],
@@ -53,16 +52,13 @@ describe("webhook store", () => {
         Effect.gen(function* () {
           const [sub] = yield* store.list();
           assert.strictEqual(sub?.id, id);
-          assert.strictEqual(sub?.lastDay, "2026-12-02");
           assert.strictEqual(sub?.pending, 1);
           assert.deepStrictEqual(sub?.filter, filter);
           // Redelivered by FIO after the restart: nothing new is queued.
           assert.isTrue(
             yield* store.ingest(
               sub!,
-              "2026-12-02",
               [
-                { id: 2, body: "two" },
                 { id: 3, body: "again" },
                 { id: 4, body: "four" },
               ],
@@ -82,12 +78,12 @@ describe("webhook store", () => {
       let now = T0;
       yield* withFile(file, (store) =>
         Effect.gen(function* () {
-          const sub = yield* store.create(account, "target-a", filter, true, DAY, [], now);
-          yield* store.ingest(sub, DAY, [{ id: 7, body: "seven" }], now);
+          const sub = yield* store.create(account, "target-a", filter, true, now);
+          yield* store.ingest(sub, [{ id: 7, body: "seven" }], now);
           const [delivery] = yield* store.due(now, 10);
-          assert.isTrue(yield* store.finish(delivery!, false, now));
+          assert.isTrue(yield* store.finish(delivery!, failed, now));
           // Finishing the same attempt twice is refused.
-          assert.isFalse(yield* store.finish(delivery!, false, now));
+          assert.isFalse(yield* store.finish(delivery!, failed, now));
           assert.deepStrictEqual(yield* store.due(now + backoff(1) - 1, 10), []);
         }),
       );
@@ -97,7 +93,7 @@ describe("webhook store", () => {
           Effect.gen(function* () {
             const [delivery] = yield* store.due(now, 10);
             assert.strictEqual(delivery?.attempts, attempt);
-            assert.isTrue(yield* store.finish(delivery!, false, now));
+            assert.isTrue(yield* store.finish(delivery!, failed, now));
           }),
         );
       }
@@ -107,6 +103,18 @@ describe("webhook store", () => {
           const [sub] = yield* store.list();
           assert.strictEqual(sub?.pending, 0);
           assert.strictEqual(sub?.dead, 1);
+          assert.isTrue(yield* store.redeliver(sub!, 7, now));
+          assert.isFalse(yield* store.redeliver(sub!, 7, now));
+          const [again] = yield* store.due(now, 10);
+          assert.strictEqual(again?.body, "seven");
+          yield* store.finish(again!, success, now + 1);
+          const [event] = yield* store.history(sub!, 10, 0);
+          assert.strictEqual(event?.state, "delivered");
+          assert.lengthOf(event!.attempts, MAX_ATTEMPTS + 1);
+          assert.deepStrictEqual(event?.attempts[0], { at: T0, status: 503, error: "http_status", manual: false });
+          assert.deepStrictEqual(event?.attempts.at(-1), { at: now + 1, status: 204, error: null, manual: true });
+          yield* store.update(sub!, "new", {}, true);
+          assert.isFalse(yield* store.redeliver((yield* store.list())[0]!, 7, now + 2));
         }),
       );
     }),
@@ -115,10 +123,9 @@ describe("webhook store", () => {
   it.effect("marks deliveries delivered and never offers them again", () =>
     memory((store) =>
       Effect.gen(function* () {
-        const sub = yield* store.create(account, "target-a", filter, true, DAY, [], T0);
+        const sub = yield* store.create(account, "target-a", filter, true, T0);
         yield* store.ingest(
           sub,
-          DAY,
           [
             { id: 1, body: "one" },
             { id: 2, body: "two" },
@@ -127,12 +134,12 @@ describe("webhook store", () => {
         );
         assert.lengthOf(yield* store.due(T0, 1), 1);
         const due = yield* store.due(T0, 10);
-        assert.isTrue(yield* store.finish(due[0]!, true, T0));
+        assert.isTrue(yield* store.finish(due[0]!, success, T0));
         assert.deepStrictEqual(
           (yield* store.due(T0, 10)).map((d) => d.id),
           [2],
         );
-        assert.isFalse(yield* store.finish(due[0]!, false, T0));
+        assert.isFalse(yield* store.finish(due[0]!, failed, T0));
       }),
     ),
   );
@@ -140,35 +147,25 @@ describe("webhook store", () => {
   it.effect("guards writes by revision and keeps the target while deliveries are pending", () =>
     memory((store) =>
       Effect.gen(function* () {
-        const sub = yield* store.create(account, "target-a", filter, true, DAY, [], T0);
-        yield* store.ingest(sub, DAY, [{ id: 1, body: "one" }], T0);
+        const sub = yield* store.create(account, "target-a", filter, true, T0);
+        yield* store.ingest(sub, [{ id: 1, body: "one" }], T0);
         assert.isFalse(yield* store.update(sub, "target-b", filter, true));
         assert.isTrue(yield* store.update(sub, sub.target, filter, false));
         // Disabled: nothing is due, the delivery stays pending.
         assert.deepStrictEqual(yield* store.due(T0, 10), []);
         // The stale copy can no longer write.
-        assert.isFalse(yield* store.ingest(sub, "2026-12-09", [{ id: 2, body: "two" }], T0));
-        assert.isFalse(yield* store.failed(sub, T0));
+        assert.isFalse(yield* store.ingest(sub, [{ id: 2, body: "two" }], T0));
         assert.isFalse(yield* store.update(sub, sub.target, filter, true));
         assert.isFalse(yield* store.remove(sub));
         const [current] = yield* store.list();
         assert.strictEqual(current?.revision, 1);
-        assert.strictEqual(current?.lastDay, DAY);
         assert.strictEqual(current?.pending, 1);
         assert.isFalse(current?.enabled);
 
-        assert.isTrue(yield* store.failed(current!, T0 + 5));
-        const [afterFailure] = yield* store.list();
-        assert.isTrue(afterFailure?.pollFailed);
-        assert.strictEqual(afterFailure?.lastPoll, T0 + 5);
-        assert.strictEqual(afterFailure?.lastDay, DAY);
-        assert.isTrue(yield* store.ingest(afterFailure!, "2026-12-02", [], T0 + 6));
-        assert.isFalse((yield* store.list())[0]?.pollFailed);
-
-        assert.isTrue(yield* store.update(afterFailure!, sub.target, filter, true));
+        assert.isTrue(yield* store.update(current!, sub.target, filter, true));
         const [enabled] = yield* store.list();
         const [delivery] = yield* store.due(T0, 10);
-        assert.isTrue(yield* store.finish(delivery!, true, T0));
+        assert.isTrue(yield* store.finish(delivery!, success, T0));
         assert.isTrue(yield* store.update(enabled!, "target-b", filter, true));
       }),
     ),
@@ -177,8 +174,8 @@ describe("webhook store", () => {
   it.effect("removes a subscription with its events", () =>
     memory((store) =>
       Effect.gen(function* () {
-        const sub = yield* store.create(account, "target-a", filter, true, DAY, [1], T0);
-        yield* store.ingest(sub, DAY, [{ id: 2, body: "two" }], T0);
+        const sub = yield* store.create(account, "target-a", filter, true, T0);
+        yield* store.ingest(sub, [{ id: 2, body: "two" }], T0);
         assert.isTrue(yield* store.remove(sub));
         assert.deepStrictEqual(yield* store.list(), []);
         assert.deepStrictEqual(yield* store.due(T0, 10), []);
@@ -189,10 +186,10 @@ describe("webhook store", () => {
     ),
   );
 
-  it.effect("rolls back the cursor when queuing fails", () =>
+  it.effect("rolls back the batch when queuing fails", () =>
     memory((store) =>
       Effect.gen(function* () {
-        const sub = yield* store.create(account, "target-a", filter, true, DAY, [], T0);
+        const sub = yield* store.create(account, "target-a", filter, true, T0);
         const sql = yield* SqlClient.SqlClient;
         yield* sql`
           CREATE TRIGGER refuse_666 BEFORE INSERT ON fio_webhook_events WHEN NEW.movement_id = 666
@@ -201,7 +198,6 @@ describe("webhook store", () => {
         const exit = yield* Effect.exit(
           store.ingest(
             sub,
-            "2026-12-05",
             [
               { id: 1, body: "one" },
               { id: 666, body: "x" },
@@ -211,8 +207,6 @@ describe("webhook store", () => {
         );
         assert.strictEqual(exit._tag, "Failure");
         assert.deepStrictEqual(yield* store.due(T0, 10), []);
-        const [current] = yield* store.list();
-        assert.strictEqual(current?.lastDay, DAY);
       }),
     ),
   );

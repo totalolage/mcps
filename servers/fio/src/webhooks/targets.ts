@@ -15,9 +15,32 @@ import { accountNameKey, FIELD_RULES, validAccountName } from "../config.js";
 export const WEBHOOK_TARGETS_VAR = "FIO_MCP_WEBHOOK_TARGETS";
 export const WEBHOOK_TIMEOUT_MS = 10_000;
 
+/** Coarse, stable delivery failure reasons. Never carries raw errors, URLs, response data or secrets. */
+export type DeliveryErrorReason =
+  | "invalid_payload"
+  | "secret_unavailable"
+  | "transport_error"
+  | "redirect_rejected"
+  | "http_status"
+  | "timeout"
+  | "internal_error";
+
+/**
+ * Outcome of one delivery attempt. `status` is the receiver's HTTP status whenever a
+ * response arrived (success, non-2xx, or rejected redirect), otherwise null.
+ */
+export interface DeliveryResult {
+  readonly ok: boolean;
+  readonly status: number | null;
+  readonly error: DeliveryErrorReason | null;
+}
+
 export interface Target {
   readonly name: string;
   readonly accounts: readonly string[];
+  /** Delivers once and reports a safe outcome; never fails. */
+  readonly sendDetailed: (body: string) => Effect.Effect<DeliveryResult>;
+  /** `sendDetailed` reduced to whether delivery succeeded. */
   readonly send: (body: string) => Effect.Effect<boolean>;
 }
 
@@ -207,7 +230,7 @@ const resolveSecret = (
   );
 };
 
-const logDeliveryFailure = (targetName: string, reason: DeliveryFailure["reason"] | "internal_error", status?: number) =>
+const logDeliveryFailure = (targetName: string, reason: DeliveryErrorReason, status?: number) =>
   Effect.logDebug(
     status === undefined
       ? `webhook delivery failed: target=${targetName} reason=${reason}`
@@ -253,27 +276,38 @@ const makeTarget = (
           }).pipe(Effect.ignore);
         }
         if (redirected || (finalUrl !== "" && finalUrl !== url) || (status >= 300 && status < 400)) {
-          return yield* new DeliveryFailure({ reason: "redirect_rejected" });
+          return yield* new DeliveryFailure({ reason: "redirect_rejected", status });
         }
         if (status < 200 || status >= 300) {
           return yield* new DeliveryFailure({ reason: "http_status", status });
         }
-        return true;
+        return status;
       }),
     );
   });
 
-  const send = (body: string): Effect.Effect<boolean> =>
+  const sendDetailed = (body: string): Effect.Effect<DeliveryResult> =>
     deliver(body).pipe(
       Effect.timeoutOrElse({
         duration: WEBHOOK_TIMEOUT_MS,
         orElse: () => Effect.fail(new DeliveryFailure({ reason: "timeout" })),
       }),
-      Effect.catch((failure) => logDeliveryFailure(name, failure.reason, failure.status).pipe(Effect.as(false))),
-      Effect.catchDefect(() => logDeliveryFailure(name, "internal_error").pipe(Effect.as(false))),
+      Effect.map((status): DeliveryResult => ({ ok: true, status, error: null })),
+      Effect.catch((failure) =>
+        logDeliveryFailure(name, failure.reason, failure.status).pipe(
+          Effect.as<DeliveryResult>({ ok: false, status: failure.status ?? null, error: failure.reason }),
+        ),
+      ),
+      Effect.catchDefect(() =>
+        logDeliveryFailure(name, "internal_error").pipe(
+          Effect.as<DeliveryResult>({ ok: false, status: null, error: "internal_error" }),
+        ),
+      ),
     );
 
-  return Object.freeze({ name, accounts, send } satisfies Target);
+  const send = (body: string): Effect.Effect<boolean> => sendDetailed(body).pipe(Effect.map((result) => result.ok));
+
+  return Object.freeze({ name, accounts, sendDetailed, send } satisfies Target);
 };
 
 /**

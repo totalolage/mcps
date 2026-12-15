@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { Effect } from "effect";
 import { SqlClient } from "effect/sql";
 import type { Account } from "../accounts.js";
+import { pragueDateOf } from "../cache/dates.js";
 import type { Filter } from "./model.js";
 
 /** Failed attempts after which a delivery is dead. */
@@ -25,17 +26,29 @@ export interface Subscription {
   readonly enabled: boolean;
   /** Bumped by every update; writes from a stale copy are refused. */
   readonly revision: number;
-  /** The last Prague day (YYYY-MM-DD) ingested. */
-  readonly lastDay: string;
-  /** Epoch ms of the last poll, successful or not. */
-  readonly lastPoll: number;
-  /** The last poll failed (lastDay was not advanced). */
-  readonly pollFailed: boolean;
-  readonly pollFailures: number;
+  readonly createdAt: number;
   /** Deliveries still to be attempted. */
   readonly pending: number;
   /** Deliveries given up after MAX_ATTEMPTS failures. */
   readonly dead: number;
+}
+
+export interface Attempt {
+  readonly at: number;
+  readonly status: number | null;
+  readonly error: string | null;
+  readonly manual: boolean;
+}
+
+export interface WebhookEvent {
+  readonly id: number;
+  readonly target: string;
+  readonly body: string;
+  readonly state: "pending" | "dead" | "delivered";
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly nextAt: number | null;
+  readonly attempts: readonly Attempt[];
 }
 
 export interface Delivery {
@@ -61,9 +74,7 @@ interface SubscriptionRow {
   readonly filter_json: string;
   readonly enabled: number;
   readonly revision: number;
-  readonly last_day: string;
-  readonly last_poll: number;
-  readonly poll_failures: number;
+  readonly created_at: number;
   readonly pending: number;
   readonly dead: number;
 }
@@ -76,10 +87,7 @@ const toSubscription = (row: SubscriptionRow): Subscription => ({
   filter: JSON.parse(row.filter_json) as Filter,
   enabled: row.enabled === 1,
   revision: row.revision,
-  lastDay: row.last_day,
-  lastPoll: row.last_poll,
-  pollFailed: row.poll_failures > 0,
-  pollFailures: row.poll_failures,
+  createdAt: row.created_at,
   pending: row.pending,
   dead: row.dead,
 });
@@ -126,6 +134,29 @@ export const WEBHOOK_MIGRATIONS = {
 
     yield* sql`CREATE INDEX fio_webhook_event_counts ON fio_webhook_events (subscription_id, state)`;
   }),
+  "0014_webhook_history": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`ALTER TABLE fio_webhook_subscriptions DROP COLUMN last_day`;
+    yield* sql`ALTER TABLE fio_webhook_subscriptions DROP COLUMN last_poll`;
+    // Earlier preview builds used either poll_failed or poll_failures.
+    const columns = yield* sql<{ name: string }>`PRAGMA table_info(fio_webhook_subscriptions)`;
+    for (const { name } of columns) {
+      if (name === "poll_failed" || name === "poll_failures")
+        yield* sql`ALTER TABLE fio_webhook_subscriptions DROP COLUMN ${sql(name)}`;
+    }
+    yield* sql`ALTER TABLE fio_webhook_events ADD COLUMN target TEXT`;
+    yield* sql`ALTER TABLE fio_webhook_events ADD COLUMN created_at INTEGER`;
+    yield* sql`ALTER TABLE fio_webhook_events ADD COLUMN manual INTEGER NOT NULL DEFAULT 0`;
+    yield* sql`UPDATE fio_webhook_events SET created_at = updated_at,
+      target = (SELECT target FROM fio_webhook_subscriptions WHERE id = subscription_id)`;
+    yield* sql`CREATE INDEX fio_webhook_history ON fio_webhook_events(subscription_id, created_at DESC, movement_id DESC) WHERE body IS NOT NULL`;
+    yield* sql`CREATE TABLE fio_webhook_attempts (
+      id INTEGER PRIMARY KEY, subscription_id TEXT NOT NULL, movement_id INTEGER NOT NULL,
+      at INTEGER NOT NULL, status INTEGER, error TEXT, manual INTEGER NOT NULL,
+      FOREIGN KEY (subscription_id, movement_id) REFERENCES fio_webhook_events(subscription_id,movement_id) ON DELETE CASCADE
+    )`;
+    yield* sql`CREATE INDEX fio_webhook_attempt_event ON fio_webhook_attempts(subscription_id,movement_id,id)`;
+  }),
 };
 
 /**
@@ -139,24 +170,10 @@ export const WEBHOOK_MIGRATIONS = {
  */
 export const makeWebhookStore = Effect.fn("WebhookStore.make")(function* () {
   const sql = yield* SqlClient.SqlClient;
-  // Avoid rebuilding or sealing payloads for the entire overlap on every poll.
-  // The primary key remains authoritative when ingest commits the new rows.
-  const unseen = Effect.fn("WebhookStore.unseen")(function* (sub: Subscription, ids: readonly number[]) {
-    const remaining = new Set(ids);
-    for (const part of chunks(ids)) {
-      const rows = yield* sql<{ movement_id: number }>`
-        SELECT movement_id FROM fio_webhook_events
-        WHERE subscription_id = ${sub.id} AND movement_id IN ${sql.in(part)}
-      `;
-      for (const row of rows) remaining.delete(row.movement_id);
-    }
-    return remaining;
-  });
-
   const list = Effect.fn("WebhookStore.list")(function* () {
     const rows = yield* sql<SubscriptionRow>`
       SELECT s.id, s.account_id, s.fingerprint, s.target, s.filter_json, s.enabled, s.revision,
-             s.last_day, s.last_poll, s.poll_failures,
+             s.created_at,
              (SELECT COUNT(*) FROM fio_webhook_events e WHERE e.subscription_id = s.id AND e.state = 'pending') AS pending,
              (SELECT COUNT(*) FROM fio_webhook_events e WHERE e.subscription_id = s.id AND e.state = 'dead') AS dead
       FROM fio_webhook_subscriptions s
@@ -165,14 +182,20 @@ export const makeWebhookStore = Effect.fn("WebhookStore.make")(function* () {
     return rows.map(toSubscription);
   });
 
-  /** Creates a subscription whose cursor is `day` and that has already seen `seen`. */
+  // Keep the baseline even when a refresh removes a movement and later restores it.
+  const baseline = (id: string, fingerprint: string, createdAt: number) => sql`
+    INSERT INTO fio_webhook_events (subscription_id, movement_id, state, created_at, updated_at)
+    SELECT ${id}, t.movement_id, 'baseline', ${createdAt}, ${createdAt}
+    FROM transactions t JOIN bindings b ON b.account_key = t.account_key
+    WHERE b.token_fingerprint = ${fingerprint} AND t.date >= ${pragueDateOf(createdAt)}
+    ON CONFLICT(subscription_id, movement_id) DO NOTHING
+  `;
+
   const create = Effect.fn("WebhookStore.create")(function* (
     account: Account,
     target: string,
     filter: Filter,
     enabled: boolean,
-    day: string,
-    seen: ReadonlyArray<number>,
     now: number,
   ) {
     const id = `whk_${randomBytes(12).toString("hex")}`;
@@ -186,27 +209,12 @@ export const makeWebhookStore = Effect.fn("WebhookStore.make")(function* () {
           filter_json: JSON.stringify(filter),
           enabled: enabled ? 1 : 0,
           revision: 0,
-          last_day: day,
-          last_poll: now,
-          poll_failures: 0,
           created_at: now,
         })}`;
-        for (const part of chunks([...new Set(seen)])) {
-          yield* sql`INSERT OR IGNORE INTO fio_webhook_events ${sql.insert(
-            part.map((movement) => ({
-              subscription_id: id,
-              movement_id: movement,
-              state: "baseline",
-              body: null,
-              attempts: 0,
-              next_at: null,
-              updated_at: now,
-            })),
-          )}`;
-        }
+        yield* baseline(id, account.tokenFingerprint, now);
       }),
     );
-    const subscription: Subscription = {
+    return {
       id,
       accountId: account.id,
       fingerprint: account.tokenFingerprint,
@@ -214,14 +222,10 @@ export const makeWebhookStore = Effect.fn("WebhookStore.make")(function* () {
       filter,
       enabled,
       revision: 0,
-      lastDay: day,
-      lastPoll: now,
-      pollFailed: false,
-      pollFailures: 0,
+      createdAt: now,
       pending: 0,
       dead: 0,
-    };
-    return subscription;
+    } satisfies Subscription;
   });
 
   /**
@@ -235,7 +239,9 @@ export const makeWebhookStore = Effect.fn("WebhookStore.make")(function* () {
     filter: Filter,
     enabled: boolean,
   ) {
-    const rows = yield* sql<{ id: string }>`
+    return yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const rows = yield* sql<{ id: string }>`
       UPDATE fio_webhook_subscriptions
       SET target = ${target}, filter_json = ${JSON.stringify(filter)}, enabled = ${enabled ? 1 : 0},
           revision = revision + 1
@@ -245,7 +251,10 @@ export const makeWebhookStore = Effect.fn("WebhookStore.make")(function* () {
         ))
       RETURNING id
     `;
-    return rows.length > 0;
+        if (rows.length && enabled && !sub.enabled) yield* baseline(sub.id, sub.fingerprint, sub.createdAt);
+        return rows.length > 0;
+      }),
+    );
   });
 
   /** Deletes the subscription and all its events when `sub` is still current. */
@@ -257,60 +266,42 @@ export const makeWebhookStore = Effect.fn("WebhookStore.make")(function* () {
         `;
         if (rows.length === 0) return false;
         // Explicit, as foreign keys may be off on this connection.
+        yield* sql`DELETE FROM fio_webhook_attempts WHERE subscription_id = ${sub.id}`;
         yield* sql`DELETE FROM fio_webhook_events WHERE subscription_id = ${sub.id}`;
         return true;
       }),
     );
   });
 
-  /**
-   * Records a successful poll of `day` in one transaction: movements not seen
-   * before are queued (body) or marked as non-matching (null), and the cursor
-   * moves to `day`. Nothing is written when `sub` is stale; returns false then.
-   */
+  // The cache calls this inside its write transaction, before advancing sync state.
   const ingest = Effect.fn("WebhookStore.ingest")(function* (
     sub: Subscription,
-    day: string,
-    movements: ReadonlyArray<Movement>,
+    movements: readonly Movement[],
     now: number,
   ) {
     return yield* sql.withTransaction(
       Effect.gen(function* () {
-        const rows = yield* sql<{ id: string }>`
-          UPDATE fio_webhook_subscriptions
-          SET last_day = ${day}, last_poll = ${now}, poll_failures = 0
-          WHERE id = ${sub.id} AND revision = ${sub.revision}
-          RETURNING id
-        `;
-        if (rows.length === 0) return false;
-        const unique = new Map<number, string | null>();
-        for (const movement of movements) if (!unique.has(movement.id)) unique.set(movement.id, movement.body);
-        for (const part of chunks([...unique])) {
-          yield* sql`INSERT OR IGNORE INTO fio_webhook_events ${sql.insert(
-            part.map(([movement, body]) => ({
+        const current =
+          yield* sql`SELECT 1 FROM fio_webhook_subscriptions WHERE id=${sub.id} AND revision=${sub.revision} AND enabled=1`;
+        if (!current.length) return false;
+        for (const part of chunks(movements)) {
+          yield* sql`INSERT INTO fio_webhook_events ${sql.insert(
+            part.map(({ id, body }) => ({
               subscription_id: sub.id,
-              movement_id: movement,
+              movement_id: id,
+              target: sub.target,
               state: body === null ? "nonmatch" : "pending",
               body,
               attempts: 0,
               next_at: body === null ? null : now,
+              created_at: now,
               updated_at: now,
             })),
-          )}`;
+          )} ON CONFLICT(subscription_id,movement_id) DO NOTHING`;
         }
         return true;
       }),
     );
-  });
-
-  /** Records a failed poll without moving the cursor. False when `sub` is stale. */
-  const failed = Effect.fn("WebhookStore.failed")(function* (sub: Subscription, now: number) {
-    const rows = yield* sql<{ id: string }>`
-      UPDATE fio_webhook_subscriptions SET last_poll = ${now}, poll_failures = poll_failures + 1
-      WHERE id = ${sub.id} AND revision = ${sub.revision}
-      RETURNING id
-    `;
-    return rows.length > 0;
   });
 
   /** Pending deliveries of enabled subscriptions whose next attempt is due, oldest first. */
@@ -335,29 +326,82 @@ export const makeWebhookStore = Effect.fn("WebhookStore.make")(function* () {
     );
   });
 
-  /**
-   * Records an attempt: delivered on success (the body is dropped), else
-   * retried with exponential backoff until MAX_ATTEMPTS failures, then dead.
-   * False when the delivery was no longer pending at `delivery.attempts`.
-   */
-  const finish = Effect.fn("WebhookStore.finish")(function* (delivery: Delivery, success: boolean, now: number) {
-    const attempts = delivery.attempts + 1;
-    let state = "pending";
-    if (success) state = "delivered";
-    else if (attempts >= MAX_ATTEMPTS) state = "dead";
-    const nextAt = state === "pending" ? now + backoff(attempts) : null;
-    const rows = yield* sql<{ movement_id: number }>`
-      UPDATE fio_webhook_events
-      SET state = ${state}, body = CASE WHEN ${state} = 'delivered' THEN NULL ELSE body END,
-          next_at = ${nextAt}, attempts = ${attempts}, updated_at = ${now}
-      WHERE subscription_id = ${delivery.subscriptionId} AND movement_id = ${delivery.id}
-        AND state = 'pending' AND attempts = ${delivery.attempts}
-      RETURNING movement_id
-    `;
+  // A redelivery starts a fresh retry budget and keeps the original event, key and history.
+  const redeliver = Effect.fn("WebhookStore.redeliver")(function* (sub: Subscription, id: number, now: number) {
+    const rows =
+      yield* sql`UPDATE fio_webhook_events SET state='pending', attempts=0, next_at=${now},updated_at=${now},manual=1
+      WHERE subscription_id=${sub.id} AND movement_id=${id} AND state IN ('dead','delivered') AND body IS NOT NULL
+      AND target=${sub.target} AND EXISTS (SELECT 1 FROM fio_webhook_subscriptions WHERE id=${sub.id} AND enabled=1
+        AND revision=${sub.revision} AND target=${sub.target}) RETURNING movement_id`;
     return rows.length > 0;
   });
 
-  return { list, create, update, remove, ingest, failed, due, finish, unseen };
+  const finish = Effect.fn("WebhookStore.finish")(function* (
+    delivery: Delivery,
+    result: { readonly ok: boolean; readonly status: number | null; readonly error: string | null },
+    now: number,
+  ) {
+    const attempts = delivery.attempts + 1;
+    let state = "pending";
+    if (result.ok) state = "delivered";
+    else if (attempts >= MAX_ATTEMPTS) state = "dead";
+    const nextAt = state === "pending" ? now + backoff(attempts) : null;
+    return yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const [row] = yield* sql<{ manual: number }>`
+        UPDATE fio_webhook_events SET state=${state}, next_at=${nextAt}, attempts=${attempts}, updated_at=${now}
+        WHERE subscription_id=${delivery.subscriptionId} AND movement_id=${delivery.id}
+          AND state='pending' AND attempts=${delivery.attempts} RETURNING manual`;
+        if (!row) return false;
+        yield* sql`INSERT INTO fio_webhook_attempts ${sql.insert({
+          subscription_id: delivery.subscriptionId,
+          movement_id: delivery.id,
+          at: now,
+          status: result.status,
+          error: result.error,
+          manual: row.manual && attempts === 1 ? 1 : 0,
+        })}`;
+        return true;
+      }),
+    );
+  });
+
+  const history = Effect.fn("WebhookStore.history")(function* (sub: Subscription, limit: number, offset: number) {
+    const rows = yield* sql<{
+      movement_id: number;
+      body: string;
+      target: string;
+      state: WebhookEvent["state"];
+      created_at: number;
+      updated_at: number;
+      next_at: number | null;
+      history: string;
+    }>`
+      SELECT e.*, (SELECT json_group_array(json_object('at',a.at,'status',a.status,'error',a.error,'manual',json(iif(a.manual,'true','false'))) ORDER BY a.id)
+       FROM fio_webhook_attempts a WHERE a.subscription_id=e.subscription_id AND a.movement_id=e.movement_id) AS history
+      FROM fio_webhook_events e WHERE e.subscription_id=${sub.id} AND e.body IS NOT NULL
+      ORDER BY e.created_at DESC, e.movement_id DESC LIMIT ${limit} OFFSET ${offset}`;
+    return rows.map(
+      (row): WebhookEvent => ({
+        id: row.movement_id,
+        body: row.body,
+        target: row.target,
+        state: row.state,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+        nextAt: row.next_at,
+        attempts: JSON.parse(row.history) as Attempt[],
+      }),
+    );
+  });
+
+  const cachedIds = Effect.fn("WebhookStore.cachedIds")(function* (accountKey: string, ids: readonly number[]) {
+    const rows = yield* sql<{ movement_id: number }>`SELECT movement_id FROM transactions WHERE account_key=${accountKey}
+      AND movement_id IN (SELECT value FROM json_each(${JSON.stringify(ids)}))`;
+    return new Set(rows.map((r) => r.movement_id));
+  });
+
+  return { cachedIds, list, create, update, remove, ingest, due, finish, history, redeliver };
 });
 
 export type WebhookStore = Effect.Success<ReturnType<typeof makeWebhookStore>>;

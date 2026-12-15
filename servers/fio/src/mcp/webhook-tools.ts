@@ -3,11 +3,10 @@ import { Clock, Effect, Layer, Schema } from "effect";
 import { McpServer, Tool, Toolkit } from "effect/ai";
 import { type Account, Accounts } from "../accounts.js";
 import { CacheError, InvalidInput } from "../errors.js";
-import { FioApi } from "../fio-api.js";
 import { Redactor } from "../redaction.js";
-import { FilterSchema, testPayload, validFilter } from "../webhooks/model.js";
+import { FilterSchema, validFilter } from "../webhooks/model.js";
 import { type Settings, Webhooks } from "../webhooks/service.js";
-import { baseline, belongsTo, targetFor } from "../webhooks/worker.js";
+import { belongsTo, sendTest, targetFor } from "../webhooks/worker.js";
 import { annotateTool, JsonObject, ToolFailure, toolsForAccounts, withAccount } from "./common.js";
 import { permittedAccount } from "./permissions.js";
 import { BANK_CODE, SYMBOL } from "./untrusted-policy.js";
@@ -47,19 +46,19 @@ export function makeWebhookToolkit(names: readonly string[]) {
     make(
       "create_transaction_subscription",
       "Create transaction subscription",
-      "Take a baseline and forward new matching full transactions to a configured webhook. Filters combine with AND. Defaults to enabled and all movements.",
+      "Forward matching transactions newly cached from today onward to a configured webhook. Filters combine with AND. Defaults to enabled and all movements.",
       { target, filter, enabled },
     ),
     make(
       "list_transaction_subscriptions",
       "List transaction subscriptions",
-      "List approved targets and account subscriptions with polling status, pending and dead delivery counts.",
+      "List approved targets and account subscriptions with pending and dead delivery counts.",
       {},
     ),
     make(
       "update_transaction_subscription",
       "Update transaction subscription",
-      "Replace supplied settings. A filter replaces the whole filter. Disabling pauses polling and delivery until resumed.",
+      "Replace supplied settings. A filter replaces the whole filter. Disabling holds queued events and skips new arrivals.",
       { id, target: Schema.optionalKey(target), filter, enabled },
     ),
     make(
@@ -94,7 +93,6 @@ export const makeWebhookHandlers = Effect.fn("Webhooks.handlers")(function* (
   { store, targets }: Settings,
 ) {
   const accounts = yield* Accounts;
-  const fio = yield* FioApi;
   const out = guardedOutput((yield* Redactor).redactDeep);
   const find = Effect.fnUntraced(function* (account: Account, id: string) {
     const sub = (yield* database(store.list())).find((s) => s.id === id && belongsTo(s, account));
@@ -113,9 +111,8 @@ export const makeWebhookHandlers = Effect.fn("Webhooks.handlers")(function* (
           yield* destination(account, args.target);
           const filter = args.filter ?? {};
           if (!validFilter(filter)) return yield* invalid("Invalid transaction filter.");
-          const { day, ids } = yield* baseline(fio, account);
           const { id } = yield* database(
-            store.create(account, args.target, filter, args.enabled ?? true, day, ids, yield* Clock.currentTimeMillis),
+            store.create(account, args.target, filter, args.enabled ?? true, yield* Clock.currentTimeMillis),
           );
           return { id, account: account.name };
         }),
@@ -159,7 +156,7 @@ export const makeWebhookHandlers = Effect.fn("Webhooks.handlers")(function* (
           const account = yield* permittedAccount(accounts, args.account);
           const sub = yield* find(account, args.id);
           const target = yield* destination(account, sub.target);
-          return { id: sub.id, delivered: yield* target.send(testPayload(sub.id, account.name)) };
+          return { id: sub.id, delivered: yield* database(sendTest(sub,account,target,store)) };
         }),
       ),
   });

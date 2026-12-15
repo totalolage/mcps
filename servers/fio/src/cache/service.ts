@@ -4,6 +4,7 @@ import { AppConfig, type AppConfigShape } from "../config.js";
 import { type CacheError, type FioRequestError, InvalidInput } from "../errors.js";
 import { FioApi } from "../fio-api.js";
 import type { NormalizedStatement, StatementInfo, Transaction } from "../statement.js";
+import { Webhooks } from "../webhooks/service.js";
 import { addDays, type DayRange, minDate, pragueDateOf, pragueToday, rangeLength } from "./dates.js";
 import { cacheFailure, Database } from "./db.js";
 import { reconcileCacheEncryption } from "./encryption.js";
@@ -211,7 +212,8 @@ const makeTransactions = Effect.fn("Transactions.make")(function* () {
   const fio = yield* FioApi;
   // Before any read or write: the cached rows sealed or opened per FIO_CACHE_ENCRYPT. Here, not in Database, so CLI commands leave them as they are.
   yield* reconcileCacheEncryption(config.cache).pipe(cacheFailure("apply FIO_CACHE_ENCRYPT to the cached transactions"));
-  const store = yield* makeCacheStore(config.cache);
+  const hooks = Option.getOrNull(yield* Effect.serviceOption(Webhooks));
+  const store = yield* makeCacheStore(config.cache, hooks?.onCommit);
   const sync = yield* makeCacheSync(store, fio, config);
   const { overlapDays, maxAgeMinutes } = config.cache;
 
@@ -470,7 +472,7 @@ export class Transactions extends Context.Service<Transactions, TransactionsShap
     Effect.gen(function* () {
       const config = yield* AppConfig;
       return config.cache.enabled
-        ? Transactions.Default.pipe(Layer.provide(Database.Live))
+        ? Transactions.Default.pipe(Layer.provide(Layer.merge(Database.Live, Webhooks.Live)))
         : Transactions.Disabled;
     }),
   ).pipe(Layer.provide(Layer.mergeAll(FioApi.Live, AppConfig.Live)));

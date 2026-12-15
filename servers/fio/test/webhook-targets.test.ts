@@ -9,7 +9,7 @@ import { FetchHttpClient, HttpClient, HttpClientError, type HttpClientRequest, H
 import { TestClock } from "effect/testing";
 import { Accounts, makeAccounts, toAccount } from "../src/accounts.js";
 import { ConfigError } from "../src/errors.js";
-import { loadTargets, type Target, WEBHOOK_TARGETS_VAR, WEBHOOK_TIMEOUT_MS } from "../src/webhooks/targets.js";
+import { type DeliveryResult, loadTargets, type Target, WEBHOOK_TARGETS_VAR, WEBHOOK_TIMEOUT_MS } from "../src/webhooks/targets.js";
 import { PAY_TOKEN, READ_TOKEN } from "./fixtures.js";
 
 interface CapturedRequest {
@@ -410,13 +410,18 @@ describe("webhook targets", () => {
           PRIVATE_HOOK_SECRET_VAR: secretVal,
         });
         const target = targets[0]!;
-        assert.deepStrictEqual(Object.keys(target), ["name", "accounts", "send"]);
-        assert.deepStrictEqual(Object.getOwnPropertyNames(target), ["name", "accounts", "send"]);
+        assert.deepStrictEqual(Object.keys(target), ["name", "accounts", "sendDetailed", "send"]);
+        assert.deepStrictEqual(Object.getOwnPropertyNames(target), ["name", "accounts", "sendDetailed", "send"]);
         assert.deepStrictEqual(Object.getOwnPropertySymbols(target), []);
         assert.isTrue(Object.isFrozen(target));
         assert.isTrue(Object.isFrozen(target.accounts));
 
-        const representations = [JSON.stringify(target), inspect(target), target.send.toString()];
+        const representations = [
+          JSON.stringify(target),
+          inspect(target),
+          target.send.toString(),
+          target.sendDetailed.toString(),
+        ];
         for (const text of representations) {
           assert.notInclude(text, "private-receiver.example.test");
           assert.notInclude(text, "secret-path");
@@ -428,6 +433,8 @@ describe("webhook targets", () => {
         // Compile-time and runtime verification: send has no Effect requirements (R = never, E = never).
         const delivery: Effect.Effect<boolean> = target.send(PAYLOAD);
         assert.isTrue(yield* delivery);
+        const detailed: Effect.Effect<DeliveryResult> = target.sendDetailed(PAYLOAD);
+        assert.deepStrictEqual(yield* detailed, { ok: true, status: 200, error: null });
       }),
     );
   });
@@ -834,6 +841,101 @@ describe("webhook targets", () => {
           assert.notInclude(line, missingPath);
           assert.notInclude(line, "PRIVATE_PAYMENT_NOTE_XYZ");
           assert.notInclude(line, "sensitive receiver response");
+        }
+      }),
+    );
+
+    it.effect("sendDetailed reports HTTP status and a coarse reason without raw errors, URLs, response data, or secrets", () =>
+      Effect.gen(function* () {
+        const secretUrl = "https://detail-receiver.example.test/private-hook?token=urltok";
+        const secretToken = "whsec_detail_sensitive_555";
+        const redirectedResponse = new Response("", { status: 200 });
+        Object.defineProperty(redirectedResponse, "redirected", { value: true });
+        const mockHttp = yield* makeMockHttp([
+          { status: 201 },
+          { status: 204 },
+          { status: 302, headers: { location: "https://other.example.test/steal" } },
+          { response: redirectedResponse },
+          { status: 404, body: `receiver said ${secretToken}` },
+          { status: 503 },
+          { transportError: `ECONNREFUSED ${secretUrl} Bearer ${secretToken}` },
+          { defect: `boom ${secretUrl} ${secretToken}` },
+          { status: 200, delayMs: WEBHOOK_TIMEOUT_MS + 5_000 },
+        ]);
+        const env: Record<string, string | undefined> = {
+          [WEBHOOK_TARGETS_VAR]: JSON.stringify([
+            { name: "detailed", url: secretUrl, secretRef: "env:DETAIL_KEY", accounts: ["Business"] },
+          ]),
+          DETAIL_KEY: secretToken,
+        };
+        const { targets } = yield* loadWith(env, { httpLayer: mockHttp.layer });
+        const target = targets[0]!;
+
+        const results: DeliveryResult[] = [];
+        const record = (result: DeliveryResult) => {
+          results.push(result);
+          return result;
+        };
+
+        assert.deepStrictEqual(record(yield* target.sendDetailed(PAYLOAD)), { ok: true, status: 201, error: null });
+        assert.deepStrictEqual(record(yield* target.sendDetailed(PAYLOAD)), { ok: true, status: 204, error: null });
+        assert.deepStrictEqual(record(yield* target.sendDetailed(PAYLOAD)), {
+          ok: false,
+          status: 302,
+          error: "redirect_rejected",
+        });
+        assert.deepStrictEqual(record(yield* target.sendDetailed(PAYLOAD)), {
+          ok: false,
+          status: 200,
+          error: "redirect_rejected",
+        });
+        assert.deepStrictEqual(record(yield* target.sendDetailed(PAYLOAD)), {
+          ok: false,
+          status: 404,
+          error: "http_status",
+        });
+        assert.deepStrictEqual(record(yield* target.sendDetailed(PAYLOAD)), {
+          ok: false,
+          status: 503,
+          error: "http_status",
+        });
+        assert.deepStrictEqual(record(yield* target.sendDetailed(PAYLOAD)), {
+          ok: false,
+          status: null,
+          error: "transport_error",
+        });
+        assert.deepStrictEqual(record(yield* target.sendDetailed(PAYLOAD)), {
+          ok: false,
+          status: null,
+          error: "internal_error",
+        });
+
+        const fiber = yield* Effect.forkChild(target.sendDetailed(PAYLOAD));
+        yield* Effect.yieldNow;
+        yield* TestClock.adjust(WEBHOOK_TIMEOUT_MS);
+        assert.deepStrictEqual(record(yield* Fiber.join(fiber)), { ok: false, status: null, error: "timeout" });
+
+        assert.deepStrictEqual(record(yield* target.sendDetailed("not-json")), {
+          ok: false,
+          status: null,
+          error: "invalid_payload",
+        });
+        env.DETAIL_KEY = undefined;
+        assert.deepStrictEqual(record(yield* target.sendDetailed(PAYLOAD)), {
+          ok: false,
+          status: null,
+          error: "secret_unavailable",
+        });
+
+        // No new requests: one HTTP request per attempt that reached the transport.
+        assert.lengthOf(yield* mockHttp.requests, 9);
+
+        const serialized = JSON.stringify(results);
+        for (const fragment of ["detail-receiver", "private-hook", "urltok", secretToken, "ECONNREFUSED", "boom", "receiver said", "DETAIL_KEY"]) {
+          assert.notInclude(serialized, fragment);
+        }
+        for (const result of results) {
+          assert.deepStrictEqual(Object.keys(result), ["ok", "status", "error"]);
         }
       }),
     );
