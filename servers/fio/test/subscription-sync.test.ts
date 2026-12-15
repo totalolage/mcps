@@ -116,7 +116,19 @@ describe("subscription-driven polling", () => {
     Effect.gen(function* () {
       yield* setNow();
       const gate = yield* Deferred.make<void>();
-      const fio = yield* fakeFio((call, n) => Deferred.await(gate).pipe(Effect.andThen(answer(call, n))));
+      const limiter = yield* makeRateLimiter({ intervalMs: 30000, maxWaitMs: 30000 });
+      let starts = 0;
+      const fio = yield* fakeFio((call, n) =>
+        limiter.run(
+          "token",
+          call.priority === "background" ? "background" : "interactive",
+          Effect.gen(function* () {
+            starts++;
+            yield* Deferred.await(gate);
+            return yield* answer(call, n);
+          }),
+        ),
+      );
       yield* Effect.gen(function* () {
         const cache = yield* Transactions;
         const acc = yield* account();
@@ -124,12 +136,85 @@ describe("subscription-driven polling", () => {
         yield* settle;
         const live = yield* Effect.forkChild(cache.transactions(acc, { from: "2026-10-16", to: TODAY }, "fio"));
         yield* settle;
-        assert.lengthOf(yield* Ref.get(fio.calls), 1);
+        assert.strictEqual(starts, 1);
         yield* Deferred.succeed(gate, undefined);
         assert.lengthOf((yield* Fiber.join(live)).transactions, 1);
         assert.lengthOf(yield* cache.subscriptions.read(acc), 1);
-        assert.lengthOf(yield* Ref.get(fio.calls), 1);
+        yield* TestClock.adjust("30 seconds");
+        assert.strictEqual(starts, 1);
       }).pipe(Effect.scoped, Effect.provide(cacheLayer(config(), fio.layer)));
+    }),
+  );
+
+  it.effect("does not inherit a queued poll's unlimited wait for the same dates", () =>
+    Effect.gen(function* () {
+      yield* setNow();
+      const limiter = yield* makeRateLimiter({ intervalMs: 30000, maxWaitMs: 30000 });
+      const fio = yield* fakeFio((call, n) =>
+        limiter.run("token", call.priority === "background" ? "background" : "interactive", answer(call, n)),
+      );
+      yield* Effect.gen(function* () {
+        const cache = yield* Transactions;
+        const acc = yield* account();
+        yield* Effect.asVoid(cache.subscriptions.watch(acc));
+        yield* cache.subscriptions.read(acc);
+        yield* TestClock.adjust("59 seconds");
+        yield* limiter.run("token", "interactive", Effect.void);
+        const waiting = yield* Effect.forkChild(limiter.run("token", "interactive", Effect.void));
+        yield* TestClock.adjust("2 seconds");
+        assert.lengthOf(yield* Ref.get(fio.calls), 2);
+        const failure = yield* Effect.flip(cache.transactions(acc, { from: "2026-10-16", to: TODAY }, "fio"));
+        assert.strictEqual(failure._tag, "RateLimited");
+        yield* TestClock.adjust("58 seconds");
+        yield* Fiber.join(waiting);
+        assert.strictEqual((yield* cache.subscriptions.read(acc))[0]?.id, 2);
+      }).pipe(Effect.scoped, Effect.provide(cacheLayer(config(), fio.layer)));
+    }),
+  );
+
+  it.effect("restarts an existing listener after token reinstatement", () =>
+    Effect.gen(function* () {
+      yield* setNow();
+      const fio = yield* fakeFio(answer);
+      yield* Effect.gen(function* () {
+        const cache = yield* Transactions;
+        const acc = yield* account();
+        const changed = yield* cache.subscriptions.watch(acc);
+        yield* changed;
+        yield* cache.retire(acc.tokenFingerprint);
+        yield* TestClock.adjust("2 minutes");
+        assert.lengthOf(yield* Ref.get(fio.calls), 1);
+        yield* cache.reinstate(acc.tokenFingerprint);
+        yield* changed;
+        assert.strictEqual((yield* cache.subscriptions.read(acc))[0]?.id, 2);
+      }).pipe(Effect.scoped, Effect.provide(cacheLayer(config(), fio.layer)));
+    }),
+  );
+
+  it.effect("keeps configured periodic history overlap while subscribed and after disconnect", () =>
+    Effect.gen(function* () {
+      yield* setNow();
+      const fio = yield* fakeFio(answer);
+      const cfg = config({ cache: { syncIntervalMinutes: 5 } });
+      yield* Effect.gen(function* () {
+        const cache = yield* Transactions;
+        const acc = yield* account();
+        yield* cache.transactions(acc, { from: "2026-10-01", to: TODAY }, "fio");
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* Effect.asVoid(cache.subscriptions.watch(acc));
+            yield* TestClock.adjust("5 minutes");
+            assert.deepStrictEqual(
+              (yield* Ref.get(fio.calls)).map((c) => c.from),
+              ["2026-10-01", ...Array(4).fill("2026-10-16"), "2026-10-12"],
+            );
+          }),
+        );
+        yield* TestClock.adjust("5 minutes");
+        const calls = yield* Ref.get(fio.calls);
+        assert.lengthOf(calls, 7);
+        assert.strictEqual(calls.at(-1)?.from, "2026-10-12");
+      }).pipe(Effect.provide(CacheSyncLive.pipe(Layer.provideMerge(cacheLayer(cfg, fio.layer)))));
     }),
   );
 

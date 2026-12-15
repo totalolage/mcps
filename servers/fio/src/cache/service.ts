@@ -19,7 +19,7 @@ import {
   type SummaryGroup,
   type TransactionFilters,
 } from "./store.js";
-import { makeSubscriptionSync, type SubscriptionSync, sharedPeriods } from "./subscriptions.js";
+import { demandCheckInterval, makeSubscriptionSync, pollIntervalMs, type SubscriptionSync, sharedPeriods } from "./subscriptions.js";
 import { historyUnlockMessage, type JobProgress, makeCacheSync, type StartRequest } from "./sync.js";
 
 export type { Source, TransactionsResult } from "./source.js";
@@ -234,7 +234,7 @@ const makeTransactions = Effect.fn("Transactions.make")(function* () {
       return (
         Option.isNone(job) ||
         job.value.status !== "running" ||
-        (yield* Clock.currentTimeMillis) - job.value.startedAt >= 2 * config.rateLimitIntervalMs
+        (yield* Clock.currentTimeMillis) - job.value.startedAt >= pollIntervalMs(config.rateLimitIntervalMs)
       );
     }),
   );
@@ -459,7 +459,7 @@ const makeTransactions = Effect.fn("Transactions.make")(function* () {
       store
         .retire(tokenFingerprint)
         .pipe(Effect.andThen(subscriptions.retire(tokenFingerprint)), Effect.andThen(sync.cancel(tokenFingerprint))),
-    reinstate: store.reinstate,
+    reinstate: (key) => Effect.andThen(store.reinstate(key), subscriptions.reinstate(key)),
   } satisfies TransactionsShape;
 });
 
@@ -499,7 +499,7 @@ export class Transactions extends Context.Service<Transactions, TransactionsShap
         status: () => disabled,
         sync: () => disabled,
         retire: subscriptions.retire,
-        reinstate: () => Effect.void,
+        reinstate: subscriptions.reinstate,
       } satisfies TransactionsShape;
     }),
   );
@@ -571,17 +571,13 @@ export const CacheSyncLive: Layer.Layer<never, never, Transactions | Accounts | 
         const demand = yield* webhookDemand(hooks, yield* accounts.list);
         yield* cache.subscriptions.setWebhooks(demand);
       });
-      yield* Effect.forkScoped(Effect.andThen(startup, Effect.repeat(refresh, Schedule.spaced("2 seconds"))));
+      yield* Effect.forkScoped(Effect.andThen(startup, Effect.repeat(refresh, Schedule.spaced(demandCheckInterval))));
     } else yield* Effect.forkScoped(startup);
     const minutes = config.cache.syncIntervalMinutes;
     if (minutes > 0) {
-      const periodic = Effect.flatMap(accounts.list, (list) =>
-        syncAll(
-          cache,
-          list.filter((a) => !cache.subscriptions.active(a.tokenFingerprint)),
-          { kind: "incremental" },
-        ),
-      );
+      // Preserve the operator's full overlap and pending history recovery.
+      // Its current-period commit also resets the subscription deadline.
+      const periodic = Effect.flatMap(accounts.list, (list) => syncAll(cache, list, { kind: "incremental" }));
       yield* Effect.forkScoped(
         Effect.sleep(`${minutes} minutes`).pipe(
           Effect.andThen(Effect.repeat(periodic, Schedule.spaced(`${minutes} minutes`))),

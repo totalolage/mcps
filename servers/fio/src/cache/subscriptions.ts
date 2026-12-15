@@ -9,6 +9,7 @@ import type { CacheStore, CommitInput } from "./store.js";
 interface Token {
   readonly listeners: Set<Queue.Queue<void>>;
   webhook: boolean;
+  retired: boolean;
   refreshed: Deferred.Deferred<readonly Transaction[]>;
   next: number;
   failures: number;
@@ -16,28 +17,43 @@ interface Token {
   timer?: Fiber.Fiber<void> | undefined;
 }
 
-const active = (token: Token) => token.webhook || token.listeners.size > 0;
+export const demandCheckInterval = "2 seconds";
+export const pollIntervalMs = (rateLimitIntervalMs: number) => 2 * rateLimitIntervalMs;
+
+const active = (token: Token) => !token.retired && (token.webhook || token.listeners.size > 0);
 const unavailable = "Could not read new Fio payment movements.";
 
-/** Join identical overlapping /periods calls. A cancelled leader releases
- * joiners to retry under their own priority rather than cancelling them. */
+/** Same-priority reads share their place in the limiter. Across priorities each
+ * caller queues with its own deadline, but a successful response from the
+ * other queue releases the redundant waiter before it uses another slot. */
 export function sharedPeriods(fio: FioApiShape): Pick<FioApiShape, "periods"> {
   type Result = Exit.Exit<NormalizedStatement, FioRequestError>;
-  const inFlight = new Map<string, Deferred.Deferred<Result>>();
+  interface Flight {
+    readonly success: Deferred.Deferred<NormalizedStatement>;
+    interactive?: Deferred.Deferred<Result>;
+    background?: Deferred.Deferred<Result>;
+  }
+  const inFlight = new Map<string, Flight>();
   const periods: FioApiShape["periods"] = (account, from, to, priority) =>
     Effect.suspend(() => {
       const key = JSON.stringify([account.tokenFingerprint, from, to]);
-      const pending = inFlight.get(key);
+      const queue = priority ?? "interactive";
+      const flight: Flight = inFlight.get(key) ?? { success: Deferred.makeUnsafe() };
+      const pending = flight[queue];
       if (pending)
         return Deferred.await(pending).pipe(
           Effect.flatMap((result) => (Exit.hasInterrupts(result) ? periods(account, from, to, priority) : result)),
         );
       const done = Deferred.makeUnsafe<Result>();
-      inFlight.set(key, done);
-      return Effect.suspend(() => fio.periods(account, from, to, priority)).pipe(
+      flight[queue] = done;
+      inFlight.set(key, flight);
+      const request = Effect.suspend(() => fio.periods(account, from, to, priority));
+      return Effect.raceFirst(request, Deferred.await(flight.success)).pipe(
         Effect.onExit((result) =>
           Effect.sync(() => {
-            inFlight.delete(key);
+            delete flight[queue];
+            if (!flight.interactive && !flight.background) inFlight.delete(key);
+            if (Exit.isSuccess(result)) Deferred.doneUnsafe(flight.success, Effect.succeed(result.value));
             Deferred.doneUnsafe(done, Effect.succeed(result));
           }),
         ),
@@ -56,12 +72,19 @@ export const makeSubscriptionSync = Effect.fn("SubscriptionSync.make")(function*
   ready: (account: Account, webhookOnly: boolean) => Effect.Effect<boolean> = () => Effect.succeed(true),
 ) {
   const scope = yield* Effect.scope;
-  const interval = 2 * rateLimitIntervalMs;
+  const interval = pollIntervalMs(rateLimitIntervalMs);
   const tokens = new Map<string, Token>();
   const state = (key: string) => {
     let token = tokens.get(key);
     if (!token) {
-      token = { listeners: new Set(), refreshed: Deferred.makeUnsafe(), webhook: false, next: 0, failures: 0 };
+      token = {
+        listeners: new Set(),
+        refreshed: Deferred.makeUnsafe(),
+        webhook: false,
+        retired: false,
+        next: 0,
+        failures: 0,
+      };
       tokens.set(key, token);
     }
     return token;
@@ -103,6 +126,7 @@ export const makeSubscriptionSync = Effect.fn("SubscriptionSync.make")(function*
       if (!account) return yield* Effect.fail(unavailable);
       const token = state(key);
       const now = yield* Clock.currentTimeMillis;
+      if (token.retired) return yield* Effect.fail(unavailable);
       if (now < token.next) return token.rows ?? (yield* Effect.fail(unavailable));
       const to = pragueDateOf(now);
       const from = addDays(to, -6);
@@ -140,7 +164,7 @@ export const makeSubscriptionSync = Effect.fn("SubscriptionSync.make")(function*
         }
         const account = (yield* accounts.list).find((a) => a.tokenFingerprint === key);
         if (!account || !(yield* ready(account, token.listeners.size === 0))) {
-          yield* Effect.sleep("2 seconds");
+          yield* Effect.sleep(demandCheckInterval);
           continue;
         }
         yield* Cache.get(pending, key).pipe(
@@ -184,10 +208,20 @@ export const makeSubscriptionSync = Effect.fn("SubscriptionSync.make")(function*
   });
   const retire = Effect.fnUntraced(function* (key: string) {
     const token = tokens.get(key);
-    tokens.delete(key);
-    if (token?.timer) yield* Fiber.interrupt(token.timer);
+    if (!token) return;
+    token.retired = true;
+    delete token.rows;
+    token.next = 0;
+    token.failures = 0;
+    yield* reconcile(key, token);
   });
-  return { watch, read, observed, setWebhooks, retire, active: (key: string) => tokens.has(key) && active(state(key)) };
+  const reinstate = Effect.fnUntraced(function* (key: string) {
+    const token = tokens.get(key);
+    if (!token?.retired) return;
+    token.retired = false;
+    yield* reconcile(key, token);
+  });
+  return { watch, read, observed, setWebhooks, retire, reinstate };
 });
 
 export type SubscriptionSync = Effect.Success<ReturnType<typeof makeSubscriptionSync>>;
