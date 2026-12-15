@@ -262,7 +262,7 @@ describe("loadConfig", () => {
       assert.isUndefined(account?.accountNumber);
       assert.strictEqual(config.baseUrl, "https://fioapi.fio.cz/v1/rest");
       assert.strictEqual(config.rateLimitIntervalMs, 30_000);
-      assert.strictEqual(config.maxWaitMs, 25_000);
+      assert.strictEqual(config.maxWaitMs, 30_000);
       assert.deepStrictEqual(config.transport, { kind: "stdio" });
       assert.strictEqual(config.cache.dbPath, "/home/test/.local/share/fio-mcp/fio.sqlite");
       // The token is held as Redacted and never printed.
@@ -516,6 +516,7 @@ describe("loadConfig", () => {
       }
       assert.strictEqual((yield* loadConfigFrom({ FIO_TOKEN: READ_TOKEN, FIO_RATE_LIMIT_INTERVAL_MS: "30000" })).rateLimitIntervalMs, 30_000);
       assert.strictEqual((yield* loadConfigFrom({ FIO_TOKEN: READ_TOKEN, FIO_RATE_LIMIT_INTERVAL_MS: "45000" })).rateLimitIntervalMs, 45_000);
+      assert.strictEqual((yield* loadConfigFrom({ FIO_TOKEN: READ_TOKEN, FIO_RATE_LIMIT_INTERVAL_MS: "45000" })).maxWaitMs, 45_000);
       assert.strictEqual(MIN_RATE_LIMIT_INTERVAL_MS, 30_000);
     }),
   );

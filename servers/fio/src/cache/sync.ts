@@ -160,7 +160,7 @@ interface RunningJob {
 
 export const makeCacheSync = Effect.fn("CacheSync.make")(function* (
   store: CacheStore,
-  fio: FioApiShape,
+  fio: Pick<FioApiShape,"periods">,
   config: AppConfigShape,
 ) {
   const scope = yield* Effect.scope;

@@ -57,7 +57,7 @@ const liveFreshness = Effect.fnUntraced(function* (range: DayRange, info: Statem
 
 /** Asks FIO for the range and hands the answer to `remember`. */
 export const fromFio = (
-  fio: FioApiShape,
+  fio: Pick<FioApiShape,"periods">,
   remember: (account: Account, statement: NormalizedStatement, range: DayRange) => Effect.Effect<void>,
 ) =>
   Effect.fnUntraced(function* (account: Account, range: DayRange) {
@@ -67,7 +67,7 @@ export const fromFio = (
   });
 
 /** Source selection over the enabled cache; a FIO answer is written through. */
-export const selectSource = (fio: FioApiShape, cache: CacheReadPath) => {
+export const selectSource = (fio: Pick<FioApiShape,"periods">, cache: CacheReadPath) => {
   const live = fromFio(fio, cache.writeThrough);
 
   /** Whether auto may answer from the cache; cache trouble means "ask FIO". */

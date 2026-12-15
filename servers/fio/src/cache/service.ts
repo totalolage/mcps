@@ -4,6 +4,7 @@ import { AppConfig, type AppConfigShape } from "../config.js";
 import { type CacheError, type FioRequestError, InvalidInput } from "../errors.js";
 import { FioApi } from "../fio-api.js";
 import type { NormalizedStatement, StatementInfo, Transaction } from "../statement.js";
+import { webhookDemand } from "../webhooks/demand.js";
 import { Webhooks } from "../webhooks/service.js";
 import { addDays, type DayRange, minDate, pragueDateOf, pragueToday, rangeLength } from "./dates.js";
 import { cacheFailure, Database } from "./db.js";
@@ -11,12 +12,14 @@ import { reconcileCacheEncryption } from "./encryption.js";
 import { fromFio, type Source, selectSource, type TransactionsResult } from "./source.js";
 import {
   type CachedAccount,
+  coveredBy,
   type GroupBy,
   makeCacheStore,
   type PendingRange,
   type SummaryGroup,
   type TransactionFilters,
 } from "./store.js";
+import { demandCheckInterval, makeSubscriptionSync, pollIntervalMs, type SubscriptionSync, sharedPeriods } from "./subscriptions.js";
 import { historyUnlockMessage, type JobProgress, makeCacheSync, type StartRequest } from "./sync.js";
 
 export type { Source, TransactionsResult } from "./source.js";
@@ -141,6 +144,7 @@ export type SyncOutcome =
     };
 
 export interface TransactionsShape {
+  readonly subscriptions: SubscriptionSync;
   /** Fails with CACHE_DISABLED when the cache is disabled, so a tool can report that before its argument errors. */
   readonly requireEnabled: Effect.Effect<void, InvalidInput>;
   /** Date-range movements from the cache or FIO, by `source`; a FIO answer is written through. */
@@ -209,11 +213,36 @@ function cachedInfo(account: Option.Option<CachedAccount>, range: DayRange): Sta
 
 const makeTransactions = Effect.fn("Transactions.make")(function* () {
   const config = yield* AppConfig;
-  const fio = yield* FioApi;
+  const fio = sharedPeriods(yield* FioApi);
   // Before any read or write: the cached rows sealed or opened per FIO_CACHE_ENCRYPT. Here, not in Database, so CLI commands leave them as they are.
   yield* reconcileCacheEncryption(config.cache).pipe(cacheFailure("apply FIO_CACHE_ENCRYPT to the cached transactions"));
   const hooks = Option.getOrNull(yield* Effect.serviceOption(Webhooks));
-  const store = yield* makeCacheStore(config.cache, hooks?.onCommit);
+  const raw = yield* makeCacheStore(config.cache, hooks?.onCommit);
+  const accounts = yield* Accounts;
+  const subscriptions = yield* makeSubscriptionSync(
+    accounts,
+    fio,
+    config.rateLimitIntervalMs,
+    raw,
+    Effect.fnUntraced(function* (account: Account, webhookOnly: boolean) {
+      // Recheck at the deadline too, in case the last rule was just paused.
+      if (webhookOnly && hooks && !(yield* webhookDemand(hooks, yield* accounts.list)).has(account.tokenFingerprint))
+        return false;
+      const job = yield* sync.progress(account);
+      // Give a newly started sync time to cover this window. A long backfill
+      // or a blocked history request must not suppress live data indefinitely.
+      return (
+        Option.isNone(job) ||
+        job.value.status !== "running" ||
+        (yield* Clock.currentTimeMillis) - job.value.startedAt >= pollIntervalMs(config.rateLimitIntervalMs)
+      );
+    }),
+  );
+  const store: typeof raw = {
+    ...raw,
+    commit: (input) =>
+      raw.commit(input).pipe(Effect.tap((result) => Effect.sync(() => subscriptions.observed(input, result.coverage)))),
+  };
   const sync = yield* makeCacheSync(store, fio, config);
   const { overlapDays, maxAgeMinutes } = config.cache;
 
@@ -228,11 +257,7 @@ const makeTransactions = Effect.fn("Transactions.make")(function* () {
   /** The range up to today; days after today have no movements yet. */
   const clamp = (range: DayRange, today: string): DayRange => ({ from: range.from, to: minDate(range.to, today) });
 
-  const freshness = Effect.fn("Transactions.freshness")(function* (
-    account: Account,
-    accountKey: string,
-    range: DayRange,
-  ) {
+  const freshness = Effect.fn("Transactions.freshness")(function* (account: Account, accountKey: string, range: DayRange) {
     const today = yield* pragueToday;
     const effective = clamp(range, today);
     const state = yield* store.syncState(account.tokenFingerprint);
@@ -411,11 +436,7 @@ const makeTransactions = Effect.fn("Transactions.make")(function* () {
     return yield* Effect.forEach(accounts, (account) => accountStatus(account));
   });
 
-  const startSync = Effect.fn("Transactions.sync")(function* (
-    account: Account,
-    request: StartRequest,
-    waitMs?: number,
-  ) {
+  const startSync = Effect.fn("Transactions.sync")(function* (account: Account, request: StartRequest, waitMs?: number) {
     const started = yield* sync.start(account, request);
     if (Option.isNone(started)) return { started: false } satisfies SyncOutcome;
     const job =
@@ -426,6 +447,7 @@ const makeTransactions = Effect.fn("Transactions.make")(function* () {
   });
 
   return {
+    subscriptions,
     requireEnabled: Effect.void,
     transactions: selectSource(fio, { boundAccount, servable, read, writeThrough }),
     record,
@@ -433,14 +455,15 @@ const makeTransactions = Effect.fn("Transactions.make")(function* () {
     summarize,
     status,
     sync: startSync,
-    retire: (tokenFingerprint) => Effect.andThen(store.retire(tokenFingerprint), sync.cancel(tokenFingerprint)),
-    reinstate: store.reinstate,
+    retire: (tokenFingerprint) =>
+      store
+        .retire(tokenFingerprint)
+        .pipe(Effect.andThen(subscriptions.retire(tokenFingerprint)), Effect.andThen(sync.cancel(tokenFingerprint))),
+    reinstate: (key) => Effect.andThen(store.reinstate(key), subscriptions.reinstate(key)),
   } satisfies TransactionsShape;
 });
 
-export class Transactions extends Context.Service<Transactions, TransactionsShape>()(
-  "fio-mcp/Transactions",
-) {
+export class Transactions extends Context.Service<Transactions, TransactionsShape>()("fio-mcp/Transactions") {
   /** The enabled cache on the SqlClient in context (tests provide an in-memory one). */
   static readonly Default = Layer.effect(Transactions, makeTransactions());
 
@@ -448,9 +471,26 @@ export class Transactions extends Context.Service<Transactions, TransactionsShap
   static readonly Disabled = Layer.effect(
     Transactions,
     Effect.gen(function* () {
-      const live = fromFio(yield* FioApi, () => Effect.void);
+      const fio = sharedPeriods(yield* FioApi);
+      const subscriptions = yield* makeSubscriptionSync(yield* Accounts, fio, (yield* AppConfig).rateLimitIntervalMs);
+      const live = fromFio(fio, (account, statement, range) =>
+        Clock.currentTimeMillis.pipe(
+          Effect.map((fetchedAt) =>
+            subscriptions.observed(
+              {
+                accountName: account.name,
+                tokenFingerprint: account.tokenFingerprint,
+                statement,
+                fetchedAt,
+              },
+              coveredBy(range, statement.info),
+            ),
+          ),
+        ),
+      );
       const disabled = Effect.fail(new InvalidInput({ detail: CACHE_DISABLED }));
       return {
+        subscriptions,
         requireEnabled: disabled,
         transactions: (account, range, source) => (source === "cache" ? disabled : live(account, range)),
         record: () => Effect.void,
@@ -458,8 +498,8 @@ export class Transactions extends Context.Service<Transactions, TransactionsShap
         summarize: () => disabled,
         status: () => disabled,
         sync: () => disabled,
-        retire: () => Effect.void,
-        reinstate: () => Effect.void,
+        retire: subscriptions.retire,
+        reinstate: subscriptions.reinstate,
       } satisfies TransactionsShape;
     }),
   );
@@ -475,7 +515,7 @@ export class Transactions extends Context.Service<Transactions, TransactionsShap
         ? Transactions.Default.pipe(Layer.provide(Layer.merge(Database.Live, Webhooks.Live)))
         : Transactions.Disabled;
     }),
-  ).pipe(Layer.provide(Layer.mergeAll(FioApi.Live, AppConfig.Live)));
+  ).pipe(Layer.provide(Layer.mergeAll(Accounts.Live, FioApi.Live, AppConfig.Live)));
 }
 
 /**
@@ -524,12 +564,24 @@ export const CacheSyncLive: Layer.Layer<never, never, Transactions | Accounts | 
     if (!config.cache.enabled) return;
     const cache = yield* Transactions;
     const accounts = yield* Accounts;
-    yield* Effect.forkScoped(syncAll(cache, yield* accounts.list, startupRequest(config)));
+    const startup = syncAll(cache, yield* accounts.list, startupRequest(config));
+    const hooks = Option.getOrNull(yield* Effect.serviceOption(Webhooks));
+    if (hooks) {
+      const refresh = Effect.gen(function* () {
+        const demand = yield* webhookDemand(hooks, yield* accounts.list);
+        yield* cache.subscriptions.setWebhooks(demand);
+      });
+      yield* Effect.forkScoped(Effect.andThen(startup, Effect.repeat(refresh, Schedule.spaced(demandCheckInterval))));
+    } else yield* Effect.forkScoped(startup);
     const minutes = config.cache.syncIntervalMinutes;
     if (minutes > 0) {
+      // Preserve the operator's full overlap and pending history recovery.
+      // Its current-period commit also resets the subscription deadline.
       const periodic = Effect.flatMap(accounts.list, (list) => syncAll(cache, list, { kind: "incremental" }));
       yield* Effect.forkScoped(
-        Effect.sleep(`${minutes} minutes`).pipe(Effect.andThen(Effect.repeat(periodic, Schedule.spaced(`${minutes} minutes`)))),
+        Effect.sleep(`${minutes} minutes`).pipe(
+          Effect.andThen(Effect.repeat(periodic, Schedule.spaced(`${minutes} minutes`))),
+        ),
       );
     }
   }),

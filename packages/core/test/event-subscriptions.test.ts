@@ -1,7 +1,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
-import { Effect, Layer, Schema, Stream } from "effect";
+import { Effect, Layer, Queue, Schema, Stream } from "effect";
 import { McpProtocol, McpServer, Tool, Toolkit } from "effect/ai";
 import { HttpRouter, HttpServer } from "effect/http";
 import { expect, it, vi } from "vitest";
@@ -26,8 +26,11 @@ const tools = McpServer.toolkit(statusToolkit).pipe(
   Layer.provide(statusToolkit.toLayer({ status: ({ label }) => Effect.succeed(label) })),
 );
 
-function start() {
+function start(options: { readonly watch?: (uri: string) => boolean; readonly onRead?: () => void } = {}) {
   const rows = [{ id: "baseline", direction: "in" }];
+  const watches = new Set<Queue.Queue<void>>();
+  let acquired = 0;
+  let released = 0;
   let reads = 0;
   let revoked = false;
   let source = "inbox-id";
@@ -41,10 +44,26 @@ function start() {
     open: (uri, principal) => {
       if (uri !== incoming && uri !== outgoing && uri !== longLabel) return Effect.fail("Unknown event resource.");
       if (principal.resources !== "all" && !principal.resources.includes(source)) return Effect.fail("No access to the event resource.");
+      const watch = Effect.acquireRelease(
+        Effect.flatMap(Queue.sliding<void>(1), (queue) =>
+          Effect.sync(() => {
+            acquired++;
+            watches.add(queue);
+            return queue;
+          }),
+        ),
+        (queue) =>
+          Effect.sync(() => {
+            released++;
+            watches.delete(queue);
+          }),
+      ).pipe(Effect.map((queue) => Queue.take(queue)));
       return Effect.succeed({
         source,
+        ...(options.watch?.(uri) ? { watch } : {}),
         read: Effect.suspend(() => {
           reads++;
+          options.onRead?.();
           if (blocked) {
             return Effect.never.pipe(Effect.ensuring(Effect.sync(() => { interrupted = true; })));
           }
@@ -100,6 +119,10 @@ function start() {
   };
   return {
     add: (id: string, direction: string) => rows.push({ id, direction }),
+    change: () => {
+      for (const queue of watches) Effect.runSync(Queue.offer(queue, undefined));
+    },
+    watches: () => ({ acquired, released }),
     reads: () => reads,
     revoke: () => {
       revoked = true;
@@ -293,6 +316,117 @@ it("still initializes a legacy SDK client and advertises modern subscriptions on
     await other.request(10, "tools/list");
     expect(other.messages[0]).toMatchObject({ result: { tools: [] } });
   } finally {
+    await server.close();
+  }
+});
+
+const updates = (messages: ReadonlyArray<JSONRPCMessage>) =>
+  messages.filter((message) => "method" in message && message.method === "notifications/resources/updated");
+
+it("reads watched sources only after a change and releases each watch with its stream", async () => {
+  const server = start({ watch: () => true });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const stream = await server.connect("owner");
+    await stream.request(1, "subscriptions/listen", { notifications: { resourceSubscriptions: [incoming, outgoing, incoming] } });
+    await vi.waitFor(() => expect(stream.messages[0]).toMatchObject({ method: "notifications/subscriptions/acknowledged" }));
+    expect(server.watches()).toEqual({ acquired: 2, released: 0 });
+    const baseline = server.reads();
+
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect(server.reads()).toBe(baseline);
+    expect(stream.messages).toHaveLength(1);
+
+    server.add("match", "in");
+    server.change();
+    await vi.waitFor(() => expect(updates(stream.messages)).toHaveLength(1));
+    expect(updates(stream.messages)[0]).toMatchObject({ params: { _meta: { [subscriptionId]: 1 }, uri: incoming } });
+    expect(server.watches()).toEqual({ acquired: 2, released: 0 });
+
+    const reader = await server.connect("owner");
+    await reader.request(2, "resources/read", { uri: incoming });
+    expect(reader.messages[0]).toMatchObject({ result: { contents: [{ uri: incoming }] } });
+    expect(server.watches()).toEqual({ acquired: 2, released: 0 });
+
+    await stream.close();
+    await vi.waitFor(() => expect(server.watches()).toEqual({ acquired: 2, released: 2 }));
+    const reads = server.reads();
+    server.add("after-cancel", "in");
+    server.change();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(server.reads()).toBe(reads);
+  } finally {
+    vi.useRealTimers();
+    await server.close();
+  }
+});
+
+it("does not lose a change signalled while a watched read is in flight", async () => {
+  let afterRead: (() => void) | undefined;
+  const server = start({ watch: () => true, onRead: () => afterRead?.() });
+  try {
+    const stream = await server.connect("owner");
+    await stream.request(1, "subscriptions/listen", { notifications: { resourceSubscriptions: [incoming] } });
+    await vi.waitFor(() => expect(stream.messages[0]).toMatchObject({ method: "notifications/subscriptions/acknowledged" }));
+    afterRead = () => {
+      afterRead = undefined;
+      queueMicrotask(() => {
+        server.add("racing", "in");
+        server.change();
+      });
+    };
+    server.add("first", "in");
+    server.change();
+    await vi.waitFor(() => expect(updates(stream.messages)).toHaveLength(2));
+  } finally {
+    await server.close();
+  }
+});
+
+it("keeps timed polling unless every subscribed source can be watched", async () => {
+  const server = start({ watch: (uri) => uri === incoming });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const stream = await server.connect("owner");
+    await stream.request(1, "subscriptions/listen", { notifications: { resourceSubscriptions: [incoming, outgoing] } });
+    await vi.waitFor(() => expect(stream.messages[0]).toMatchObject({ method: "notifications/subscriptions/acknowledged" }));
+    expect(server.watches()).toEqual({ acquired: 1, released: 0 });
+    const baseline = server.reads();
+    server.add("match", "in");
+    server.change();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(server.reads()).toBe(baseline);
+    await vi.advanceTimersByTimeAsync(59_000);
+    expect(updates(stream.messages)).toHaveLength(1);
+    await stream.close();
+    await vi.waitFor(() => expect(server.watches()).toEqual({ acquired: 1, released: 1 }));
+  } finally {
+    vi.useRealTimers();
+    await server.close();
+  }
+});
+
+it("releases watches when a watched stream loses authorization or fails its initial read", async () => {
+  const server = start({ watch: () => true });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    server.unavailable(true);
+    const failed = await server.connect("owner");
+    await failed.request(1, "subscriptions/listen", { notifications: { resourceSubscriptions: [incoming] } });
+    await vi.waitFor(() => expect(failed.messages[0]).toMatchObject({ id: 1, error: { code: -32603 } }));
+    expect(server.watches()).toEqual({ acquired: 1, released: 1 });
+    server.unavailable(false);
+
+    const owner = await server.connect("owner");
+    await owner.request(2, "subscriptions/listen", { notifications: { resourceSubscriptions: [incoming] } });
+    await vi.waitFor(() => expect(owner.messages[0]).toMatchObject({ method: "notifications/subscriptions/acknowledged" }));
+    expect(server.watches()).toEqual({ acquired: 2, released: 1 });
+    server.revoke();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(owner.messages[1]).toMatchObject({ id: 2, result: { resultType: "complete" } });
+    expect(server.watches()).toEqual({ acquired: 2, released: 2 });
+  } finally {
+    vi.useRealTimers();
     await server.close();
   }
 });

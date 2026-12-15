@@ -1,10 +1,9 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { CurrentPrincipal, type Principal } from "@mcps/core/transport/principal.js";
-import { Cache, Effect, Exit } from "effect";
+import { Effect } from "effect";
 import { Accounts } from "../accounts.js";
-import { addDays, pragueToday } from "../cache/dates.js";
+import { Transactions } from "../cache/service.js";
 import { validAccountName } from "../config.js";
-import { FioApi } from "../fio-api.js";
 import type { Transaction } from "../statement.js";
 import { permittedAccount } from "./permissions.js";
 import { BANK_CODE, CURRENCY, CZECH_ACCOUNT, DATE, IBAN, SYMBOL } from "./untrusted-policy.js";
@@ -13,7 +12,6 @@ const FILTERS = ["direction", "currency", "minAmount", "maxAmount", "variableSym
 const URI_TEMPLATE = `fio://payments/{account}{?${FILTERS.join(",")}}`;
 const INVALID_URI = "Invalid Fio payment event URI or filters.";
 const ACCOUNT_UNAVAILABLE = "The Fio account is unavailable or access was not granted.";
-const READ_FAILED = "Could not read new Fio payment movements.";
 
 type Direction = "in" | "out";
 
@@ -117,29 +115,9 @@ function matches(event: PaymentEvent, selection: PaymentSelection): boolean {
 }
 
 export const makePaymentEvents = Effect.fnUntraced(function* () {
+  const { subscriptions } = yield* Transactions;
   const accounts = yield* Accounts;
-  const fio = yield* FioApi;
   const sourceKey = randomBytes(32);
-
-  const pending = yield* Cache.makeWith(
-    Effect.fnUntraced(function* (fingerprint: string) {
-      // Let both caches publish their pending entry before starting the provider.
-      yield* Effect.yieldNow;
-      const account = (yield* accounts.list).find((candidate) => candidate.tokenFingerprint === fingerprint);
-      if (account === undefined) return yield* Effect.fail(ACCOUNT_UNAVAILABLE);
-      const today = yield* pragueToday;
-      const { transactions } = yield* fio.periods(account, addDays(today, -6), today, "background").pipe(
-        Effect.mapError(() => READ_FAILED),
-      );
-      return transactions.map(toPaymentEvent).filter((event) => event !== null);
-    }),
-    { capacity: Infinity, timeToLive: () => 0 },
-  );
-  // Eviction of a retained snapshot must leave any shared request in flight alone.
-  const snapshots = yield* Cache.makeWith((fingerprint: string) => Cache.get(pending, fingerprint), {
-    capacity: 256,
-    timeToLive: (exit) => (Exit.isSuccess(exit) ? "30 seconds" : 0),
-  });
 
   return {
     name: "fio-payments",
@@ -162,11 +140,12 @@ export const makePaymentEvents = Effect.fnUntraced(function* () {
       );
       const read = Effect.gen(function* () {
         yield* sameAccount;
-        const events = yield* Cache.get(snapshots, account.tokenFingerprint);
+        const rows = yield* subscriptions.read(account);
+        const events = rows.map(toPaymentEvent).filter((event) => event !== null);
         yield* sameAccount;
         return events.filter((event) => matches(event, selection));
       });
-      return { source, read };
+      return { source, read, watch: subscriptions.watch(account) };
     }),
   };
 });
