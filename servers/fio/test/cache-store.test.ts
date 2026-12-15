@@ -99,6 +99,7 @@ describe("cache database", () => {
           [14, "webhook_history"],
           [15, "webhook_pauses"],
           [16, "webhook_endpoints"],
+          [17, "token_probes"],
         ]);
         const store = yield* makeCacheStore();
         const pending = (fp: string) => Effect.map(store.syncState(fp), (state) => state.pending);

@@ -555,6 +555,77 @@ describe("accounts at /admin", () => {
     expect(await movements()).toEqual([3301]);
   });
 
+  it("sets the test target separately and schedules automatic checks only on new token edits", async () => {
+    const admin = await signedIn();
+    const before = (await admin.page("/admin")).html;
+    const main = idOf(before, "main");
+    expect(before).toContain("Test target account");
+    expect(before).not.toContain('name="displayedTarget"');
+    const save = (target: string) => admin.act("/admin/accounts/probe-target", { target });
+    expect((await save("000/2010")).message).toContain("Enter a Czech account");
+    const target = "123456789/0300";
+    const saved = await save(target);
+    expect(saved.html).toContain(`name="displayedTarget" value="${target}"`);
+    expect(saved.html).toContain("real 0.01 CZK");
+    expect(saved.html).not.toContain("Payment check scheduled");
+    const rotated = await admin.act("/admin/accounts/rotate", { id: main, token: NEW_MAIN_TOKEN, displayedTarget: target });
+    expect(rotated.html).toContain("Payment check scheduled");
+    const added = await admin.act("/admin/accounts/add", { name: "third", token: THIRD_TOKEN, displayedTarget: target });
+    expect(added.html.match(/Payment check scheduled/g)).toHaveLength(2);
+    const off = await save("");
+    expect(off.html).not.toContain("Payment check scheduled");
+    expect(off.html).not.toContain('name="displayedTarget"');
+    expect(off.html.match(/Payment check skipped/g)).toHaveLength(2);
+  });
+
+  it("counts down from saving a token across reloads without blocking early tests", async () => {
+    using _clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+    const admin = await signedIn();
+    harness.clock.advance(300_000);
+    const initial = (await admin.page("/admin")).html;
+    expect(initial).not.toContain('role="timer"');
+    const main = idOf(initial, "main");
+    const added = await admin.act("/admin/accounts/add", { name: "third", token: THIRD_TOKEN });
+    expect(added.html).toContain('aria-label="5:00 remaining at page load"');
+    expect(added.html).toContain("HTTP 500");
+    expect(added.html).not.toContain("<script");
+    harness.clock.advance(61_000);
+    const rotated = await admin.act("/admin/accounts/rotate", { id: main, token: NEW_MAIN_TOKEN });
+    expect(rotated.html).toContain('aria-label="3:59 remaining at page load"');
+    expect(rotated.html).toContain('aria-label="5:00 remaining at page load"');
+    const tested = await admin.act("/admin/accounts/test", { id: main });
+    expect(tested.message).toContain("FIO accepted");
+    expect(tested.html).not.toContain('aria-label="5:00');
+    harness.clock.advance(238_999);
+    const last = (await admin.page("/admin")).html;
+    expect(last).toContain('aria-label="0:01 remaining at page load"');
+    expect(last).toContain('values="0 0;0 -20"');
+    harness.clock.advance(1);
+    expect((await admin.page("/admin")).html).not.toContain('role="timer"');
+  });
+
+  it("keeps the estimate if an early read test fails", async () => {
+    const admin = await signedIn();
+    harness.clock.advance(300_000);
+    const main = idOf((await admin.page("/admin")).html, "main");
+    await admin.act("/admin/accounts/test", { id: main });
+    const another = await admin.act("/admin/accounts/add", { name: "another", token: FIO_TOKEN });
+    const test = await admin.act("/admin/accounts/test", { id: idOf(another.html, "another") });
+    expect(test.message).toContain("Rate limited");
+    expect(test.html).toContain('role="timer"');
+  });
+
+  it("clears the estimate on a successful sync and shows it again for a different token", async () => {
+    const admin = await signedIn();
+    harness.clock.advance(300_000);
+    const main = idOf((await admin.page("/admin")).html, "main");
+    const rotate = (token: string) => admin.act("/admin/accounts/rotate", { id: main, token });
+    expect((await rotate(NEW_MAIN_TOKEN)).html).toContain('role="timer"');
+    await purging(admin).cache(NEW_MAIN_TOKEN, "main", 1101);
+    expect((await admin.page("/admin")).html).not.toContain('role="timer"');
+    expect((await rotate(THIRD_TOKEN)).html).toContain('role="timer"');
+  });
+
   it("tests a token with one read-only call through its rate limiter, which follows a replaced token", async () => {
     const admin = await signedIn();
     const page = await admin.page("/admin");
@@ -814,6 +885,19 @@ describe("admin TOTP second factor at /admin/login (SEC-03)", () => {
   it("shows no code field when the secret is not configured", async () => {
     const { html } = await new Admin().page("/admin/login");
     expect(html).not.toContain('name="totp"');
+  });
+
+  it("requires a fresh code to change the automatic payment target", async () => {
+    await harness.close();
+    harness = await startOAuth({ totpSecret: Redacted.make(SECRET) });
+    const admin = new Admin();
+    await admin.page("/admin/login");
+    expect((await admin.post("/admin/login", { password: PASSWORD, totp: codeNow() })).status).toBe(303);
+    expect((await admin.page("/admin")).html).toContain('name="totp"');
+    const save = (totp: string) => admin.act("/admin/accounts/probe-target", { target: "123456789/0300", totp });
+    expect((await save(wrongCode())).html).not.toContain('name="displayedTarget"');
+    harness.clock.advance(30_000);
+    expect((await save(codeNow())).html).toContain('name="displayedTarget"');
   });
 
   it("needs a current, unused code with the password and counts a wrong or missing one", async () => {

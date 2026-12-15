@@ -65,4 +65,16 @@ export const ACCOUNT_MIGRATIONS: Migrations = {
       SELECT account_id, token_fingerprint, token_updated_at FROM fio_accounts
     `;
   }),
+  // No backfill. Installing the feature must never trigger an upload.
+  "0017_token_probes": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`
+      CREATE TABLE token_probes (
+        token_fingerprint TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        due_at INTEGER NOT NULL,
+        status TEXT NOT NULL
+      )
+    `;
+  }),
 };

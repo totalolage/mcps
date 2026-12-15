@@ -520,14 +520,14 @@ export class Transactions extends Context.Service<Transactions, TransactionsShap
 
 /**
  * What /admin does to an account's cached data, on the SqlClient in
- * context: renames its token's binding, or deletes what its tokens cached
+ * context: reads or renames its token's binding, or deletes what its tokens cached
  * (`purgeTokens`, see the store). Not a `Transactions` member: it must also
  * reach data cached before the cache was disabled, when `Disabled` opens no
  * database. Fence writers with `Transactions.retire` first.
  */
 export const makeCachedData = Effect.fn("CachedData.make")(function* () {
   const store = yield* makeCacheStore();
-  return { renameBinding: store.renameBinding, purgeTokens: store.purgeTokens };
+  return { account: store.account, binding: store.binding, renameBinding: store.renameBinding, purgeTokens: store.purgeTokens };
 });
 
 /** What startup runs for each token (and for a token added at runtime): the full startup sync, or only an interrupted job. */

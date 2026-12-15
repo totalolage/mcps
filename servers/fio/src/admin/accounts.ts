@@ -1,13 +1,21 @@
 import { stripMarks } from "@mcps/core/mcp/untrusted.js";
-import { Effect, Redacted, Schema, Semaphore } from "effect";
+import { Clock, Effect, Option, Redacted, Schema, Semaphore } from "effect";
 import { SqlClient } from "effect/sql";
-import { AccountNotFound, AccountStoreError, makeAccountStore, type NewAccount } from "../account-store.js";
-import { type Account, Accounts } from "../accounts.js";
+import {
+  AccountNotFound,
+  type AccountRecord,
+  AccountStoreError,
+  makeAccountStore,
+  type NewAccount,
+} from "../account-store.js";
+import { type Account, Accounts, tokenFingerprint } from "../accounts.js";
 import { makeCachedData, Transactions } from "../cache/service.js";
 import { ACCOUNT_NUMBER, CURRENCY, FIELD_RULES, TOKEN, validAccountName } from "../config.js";
 import type { CacheError, FioRequestError } from "../errors.js";
 import { FioApi } from "../fio-api.js";
 import { parseLastStatement } from "../statement.js";
+import { validProbeTarget } from "./payment-probe.js";
+import { ACTIVATION_MS, probeFailure, probeStore } from "./probe-store.js";
 
 /**
  * Account changes from /admin. Each writes the database first, then
@@ -87,8 +95,24 @@ export const makeAccountAdmin = Effect.fn("AccountAdmin.make")(function* (key: R
   const cacheStore = yield* makeCachedData();
   const lock = yield* Semaphore.make(1);
 
-  /** Accounts as stored, with created and token-replaced times. */
-  const records = store.load;
+  // Fio measures from issuance. We only know when the operator saved the token.
+  // A test proves read access without creating a statement binding.
+  const probes = probeStore(sql);
+  const tested = new Map<string, string>();
+  const records = Effect.gen(function* () {
+    const rows = yield* store.load;
+    const now = yield* Clock.currentTimeMillis;
+    return yield* Effect.forEach(
+      rows,
+      Effect.fnUntraced(function* (row: AccountRecord) {
+        const { id, tokenFingerprint } = row.account;
+        const remaining = Math.min(ACTIVATION_MS, row.tokenUpdatedAt + ACTIVATION_MS - now);
+        if (remaining <= 0 || tested.get(id) === tokenFingerprint) return { ...row, activationSeconds: 0 };
+        const binding = yield* cacheStore.binding(tokenFingerprint).pipe(Effect.orElseSucceed(() => Option.none()));
+        return { ...row, activationSeconds: Option.isSome(binding) ? 0 : Math.ceil(remaining / 1000) };
+      }),
+    );
+  });
 
   /**
    * Publishes the stored accounts. First, tokens no account uses any more are
@@ -117,16 +141,43 @@ export const makeAccountAdmin = Effect.fn("AccountAdmin.make")(function* (key: R
       return account === undefined ? Effect.fail(new AccountNotFound()) : Effect.succeed(account);
     });
 
-  const add = (input: AccountInput) =>
+  const setTarget = (value: string) =>
+    exclusive(
+      Effect.gen(function* () {
+        const recipient = value.trim();
+        if (recipient && !validProbeTarget(recipient))
+          return yield* fail(
+            "Enter a Czech account number and bank code, for example 123456789/2010, or leave it blank to turn off automatic checks.",
+          );
+        yield* probes.save(recipient).pipe(Effect.mapError(probeFailure));
+        return recipient;
+      }),
+    );
+
+  const add = (input: AccountInput, displayedTarget = "") =>
     exclusive(
       Effect.gen(function* () {
         const account: NewAccount = {
           name: yield* checkName(input.name),
           token: yield* checkToken(input.token),
-          accountNumber: yield* optional(input.accountNumber, ACCOUNT_NUMBER, `The account number ${FIELD_RULES.accountNumber}.`),
-          currency: yield* optional(input.currency, CURRENCY, `The currency ${FIELD_RULES.currency}.`, (s) => s.toUpperCase()),
+          accountNumber: yield* optional(
+            input.accountNumber,
+            ACCOUNT_NUMBER,
+            `The account number ${FIELD_RULES.accountNumber}.`,
+          ),
+          currency: yield* optional(input.currency, CURRENCY, `The currency ${FIELD_RULES.currency}.`, (s) =>
+            s.toUpperCase(),
+          ),
         };
-        const id = yield* store.insert(account);
+        const id = yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              const created = yield* store.insert(account);
+              yield* probes.schedule(created, displayedTarget);
+              return created;
+            }),
+          )
+          .pipe(Effect.catchTag("SqlError", () => Effect.fail(probeFailure())));
         yield* reload;
         yield* Effect.logInfo(`admin: account ${id} added`);
         return account.name;
@@ -147,12 +198,19 @@ export const makeAccountAdmin = Effect.fn("AccountAdmin.make")(function* (key: R
     );
 
   /** Replaces the token. Grants name tokens, so existing grants no longer cover this account. */
-  const rotate = (accountId: string, rawToken: string) =>
+  const rotate = (accountId: string, rawToken: string, displayedTarget = "") =>
     exclusive(
       Effect.gen(function* () {
         const token = yield* checkToken(rawToken);
         const account = yield* find(accountId);
-        yield* store.rotate(accountId, token);
+        yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              yield* store.rotate(accountId, token);
+              if (account.tokenFingerprint !== tokenFingerprint(token)) yield* probes.schedule(accountId, displayedTarget);
+            }),
+          )
+          .pipe(Effect.catchTag("SqlError", () => Effect.fail(probeFailure())));
         yield* reload;
         yield* Effect.logInfo(`admin: the token of account ${accountId} was replaced`);
         return account.name;
@@ -189,7 +247,11 @@ export const makeAccountAdmin = Effect.fn("AccountAdmin.make")(function* (key: R
           // and its token writes again (a job the retirement stopped stays stopped; its
           // pending ranges are saved for the next sync).
           const outcome = yield* sql
-            .withTransaction(Effect.flatMap(store.remove(accountId), (fingerprints) => cacheStore.purgeTokens(fingerprints, new Set(others.flatMap(tokensOf)))))
+            .withTransaction(
+              Effect.flatMap(store.remove(accountId), (fingerprints) =>
+                cacheStore.purgeTokens(fingerprints, new Set(others.flatMap(tokensOf))),
+              ),
+            )
             .pipe(
               Effect.catchTag("SqlError", (cause) =>
                 Effect.logError("accounts: failed to remove the account", cause).pipe(
@@ -202,7 +264,9 @@ export const makeAccountAdmin = Effect.fn("AccountAdmin.make")(function* (key: R
           removed = {
             kind: "purged",
             deleted: outcome.deleted,
-            accounts: others.filter((other) => tokensOf(other).some((fp) => outcome.sharedWith.includes(fp))).map((other) => other.name),
+            accounts: others
+              .filter((other) => tokensOf(other).some((fp) => outcome.sharedWith.includes(fp)))
+              .map((other) => other.name),
             unattributed: outcome.unattributed,
           };
         }
@@ -218,9 +282,10 @@ export const makeAccountAdmin = Effect.fn("AccountAdmin.make")(function* (key: R
    */
   const test = Effect.fn("AccountAdmin.test")(function* (accountId: string) {
     const account = yield* find(accountId);
-    const body = yield* fio.lastStatement(account).pipe(
-      Effect.mapError((error: FioRequestError) => new TokenTestFailed({ reason: stripMarks(error.message) })),
-    );
+    const body = yield* fio
+      .lastStatement(account)
+      .pipe(Effect.mapError((error: FioRequestError) => new TokenTestFailed({ reason: stripMarks(error.message) })));
+    tested.set(accountId, account.tokenFingerprint);
     const latest = parseLastStatement(body);
     return {
       name: account.name,
@@ -228,7 +293,7 @@ export const makeAccountAdmin = Effect.fn("AccountAdmin.make")(function* (key: R
     };
   });
 
-  return { records, add, rename, rotate, remove, test };
+  return { records, add, rename, rotate, remove, test, setTarget, probes, exclusive };
 });
 
 export type AccountAdmin = Effect.Success<ReturnType<typeof makeAccountAdmin>>;
