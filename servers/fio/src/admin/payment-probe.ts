@@ -15,7 +15,7 @@ const RECIPIENT = /^(?:(\d{1,6})-)?(\d{1,10})\/(\d{4})$/;
 const PAYER_ACCOUNT = /^\d{1,10}$/;
 
 /** Fio's own bank code: only then is a self-payment check meaningful. */
-const FIO_BANK_CODE = "2010";
+export const FIO_BANK_CODE = "2010";
 
 /** Message shown on the FIO signing screen so the operator knows to refuse it. */
 const PROBE_MESSAGE = "DECLINE this admin token probe";

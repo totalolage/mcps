@@ -5,7 +5,9 @@ import { pragueDateOf } from "../cache/dates.js";
 import { makeCachedData, Transactions } from "../cache/service.js";
 import { PaymentControls } from "../payment-controls.js";
 import type { AccountAdmin } from "./accounts.js";
-import { submitProbe } from "./payment-probe.js";
+import { FIO_BANK_CODE, submitProbe } from "./payment-probe.js";
+
+const MAX_OVERDUE_MS = 60 * 60_000;
 
 export const makeProbeWorker = Effect.fn("TokenProbes.make")(function* (admin: AccountAdmin) {
   const { probes } = admin;
@@ -21,7 +23,7 @@ export const makeProbeWorker = Effect.fn("TokenProbes.make")(function* (admin: A
         list.find((a) => a.id === job.account_id && a.tokenFingerprint === job.token_fingerprint),
       );
       const account = yield* current;
-      if (!account || now - job.due_at >= 60 * 60_000) {
+      if (!account || now - job.due_at >= MAX_OVERDUE_MS) {
         yield* probes.skip(job);
         continue;
       }
@@ -47,10 +49,10 @@ export const makeProbeWorker = Effect.fn("TokenProbes.make")(function* (admin: A
           if (target === undefined) return;
           if (
             !target ||
-            (yield* Clock.currentTimeMillis) - job.due_at >= 60 * 60_000 ||
+            (yield* Clock.currentTimeMillis) - job.due_at >= MAX_OVERDUE_MS ||
             !(yield* current) ||
             !payer?.accountId ||
-            payer.bankId !== "2010" ||
+            payer.bankId !== FIO_BANK_CODE ||
             payer.currency !== "CZK" ||
             (account.configuredAccountNumber && account.configuredAccountNumber !== payer.accountId) ||
             (account.configuredCurrency && account.configuredCurrency !== payer.currency)
@@ -58,12 +60,15 @@ export const makeProbeWorker = Effect.fn("TokenProbes.make")(function* (admin: A
             yield* probes.finish(job, "skipped");
             return;
           }
-          const outcome = yield* submitProbe(
-            payments,
-            account,
-            { accountNumber: payer.accountId, currency: payer.currency },
-            target,
-            `probe-${randomUUID()}`,
+          const outcome = yield* probes.uploading(
+            job,
+            submitProbe(
+              payments,
+              account,
+              { accountNumber: payer.accountId, currency: payer.currency },
+              target,
+              `probe-${randomUUID()}`,
+            ),
           );
           yield* probes.finish(job, outcome);
         }),

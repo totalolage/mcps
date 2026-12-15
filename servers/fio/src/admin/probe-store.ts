@@ -4,7 +4,7 @@ import { AccountStoreError } from "../account-store.js";
 import type { ProbeOutcome } from "./payment-probe.js";
 
 export const ACTIVATION_MS = 5 * 60_000;
-export type ProbeStatus = "pending" | ProbeOutcome;
+export type ProbeStatus = "pending" | "uploading" | ProbeOutcome;
 
 interface Probe {
   readonly token_fingerprint: string;
@@ -40,10 +40,13 @@ export function probeStore(sql: SqlClient.SqlClient) {
     yield* sql`INSERT INTO token_probes (token_fingerprint,account_id,due_at,status)
       SELECT token_fingerprint, account_id, token_updated_at + ${ACTIVATION_MS}, 'pending'
       FROM fio_accounts WHERE account_id=${id}
-      ON CONFLICT(token_fingerprint) DO NOTHING`;
+      ON CONFLICT(token_fingerprint) DO UPDATE SET
+        account_id=excluded.account_id, due_at=excluded.due_at, status='pending'
+      WHERE token_probes.status IN ('pending','skipped')`;
   });
   const skip = (job: Probe) => sql`
     UPDATE token_probes SET status='skipped' WHERE token_fingerprint=${job.token_fingerprint} AND status='pending'
+        AND account_id=${job.account_id} AND due_at=${job.due_at}
   `;
   const due = (now: number) => sql<Probe>`
     SELECT * FROM token_probes WHERE status='pending' AND due_at<=${now} ORDER BY due_at
@@ -54,16 +57,33 @@ export function probeStore(sql: SqlClient.SqlClient) {
     sql<{ recipient: string | null }>`
       UPDATE token_probes SET status='unknown'
       WHERE token_fingerprint=${job.token_fingerprint} AND status='pending'
+        AND account_id=${job.account_id} AND due_at=${job.due_at}
         AND EXISTS (SELECT 1 FROM fio_accounts WHERE account_id=${job.account_id} AND token_fingerprint=${job.token_fingerprint})
       RETURNING (SELECT value FROM server_settings WHERE key='payment_probe_target') AS recipient
     `.pipe(Effect.map((rows) => rows[0]?.recipient));
   const finish = (job: Probe, outcome: ProbeOutcome) => sql`
     UPDATE token_probes SET status=${outcome} WHERE token_fingerprint=${job.token_fingerprint}
   `;
+  // Keep the durable unknown state on interruption. Only this process knows
+  // which uploads are still running.
+  const active = new Set<string>();
+  const uploading = (job: Probe, submit: Effect.Effect<ProbeOutcome>) =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => active.add(job.token_fingerprint)),
+      () => submit,
+      () => Effect.sync(() => active.delete(job.token_fingerprint)),
+    );
   const statuses = sql<Probe>`
     SELECT p.* FROM token_probes p JOIN fio_accounts a ON p.token_fingerprint=a.token_fingerprint
-  `.pipe(Effect.map((rows) => new Map(rows.map((row) => [row.token_fingerprint, row.status]))));
-  return { target, save, schedule, skip, due, claim, finish, statuses };
+  `.pipe(
+    Effect.map(
+      (rows) =>
+        new Map<string, ProbeStatus>(
+          rows.map((row) => [row.token_fingerprint, active.has(row.token_fingerprint) ? "uploading" : row.status]),
+        ),
+    ),
+  );
+  return { target, save, schedule, skip, due, claim, finish, uploading, statuses };
 }
 
 export const probeFailure = () => new AccountStoreError({ operation: "update the payment rights check" });

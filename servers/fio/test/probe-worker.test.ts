@@ -57,11 +57,13 @@ describe("automatic payment checks", () => {
         yield* worker.run;
         assert.lengthOf(uploads, 0);
         const restarted = yield* makeProbeWorker(yield* makeAccountAdmin(key));
-        yield* Effect.scoped(Effect.gen(function* () {
-          yield* Effect.forkScoped(restarted.loop);
-          yield* TestClock.adjust("6 seconds");
-          assert.lengthOf(uploads, 1);
-        }));
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* Effect.forkScoped(restarted.loop);
+            yield* TestClock.adjust("6 seconds");
+            assert.lengthOf(uploads, 1);
+          }),
+        );
         yield* worker.run;
         assert.lengthOf(uploads, 1);
         const rows = yield* (yield* PaymentControls).listAudit({ limit: 10 });
@@ -98,6 +100,50 @@ describe("automatic payment checks", () => {
       }),
     );
   }
+  it.effect("restarts the activation delay after removal and ignores stale jobs for the previous account", () =>
+    Effect.gen(function* () {
+      const { uploads, layer } = yield* setup();
+      yield* Effect.gen(function* () {
+        const admin = yield* makeAccountAdmin(key);
+        const worker = yield* makeProbeWorker(admin);
+        yield* admin.setTarget(target);
+        yield* admin.rotate((yield* account("main")).id, TOKEN_B, target);
+        const [old] = yield* admin.probes.due(Number.MAX_SAFE_INTEGER);
+        yield* TestClock.adjust("4 minutes");
+        yield* admin.remove((yield* account("main")).id, false);
+        yield* admin.add({ name: "again", token: TOKEN_B, accountNumber: undefined, currency: undefined }, target);
+        yield* TestClock.adjust("1 minute");
+        yield* admin.probes.skip(old!);
+        assert.isUndefined(yield* admin.probes.claim(old!));
+        yield* worker.run;
+        assert.lengthOf(uploads, 0);
+        yield* TestClock.adjust("4 minutes");
+        yield* worker.run;
+        assert.lengthOf(uploads, 1);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+  it.effect("allows another token change after cancellation but never repeats an accepted test", () =>
+    Effect.gen(function* () {
+      const { uploads, layer } = yield* setup();
+      yield* Effect.gen(function* () {
+        const admin = yield* makeAccountAdmin(key);
+        const worker = yield* makeProbeWorker(admin);
+        const id = (yield* account("main")).id;
+        yield* admin.setTarget("987654321/2010");
+        yield* admin.rotate(id, TOKEN_B, "987654321/2010");
+        yield* admin.setTarget(target);
+        for (const count of [1, 2]) {
+          yield* admin.rotate(id, TOKEN_A, target);
+          yield* admin.rotate(id, TOKEN_B, target);
+          yield* TestClock.adjust("5 minutes");
+          yield* worker.run;
+          assert.lengthOf(uploads, 1, `cycle ${count}`);
+        }
+        assert.strictEqual((yield* (yield* PaymentControls).listAudit({ limit: 10 }))[0]?.payees[0]?.payee, target);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
   it.effect("skips removed accounts, mismatched payers and overdue jobs", () =>
     Effect.gen(function* () {
       const { uploads, layer } = yield* setup();
@@ -137,6 +183,16 @@ describe("automatic payment checks", () => {
         yield* TestClock.adjust("6 minutes");
         const [job] = yield* admin.probes.due(Number.MAX_SAFE_INTEGER);
         assert.strictEqual(yield* admin.probes.claim(job!), target);
+        yield* admin.probes.uploading(
+          job!,
+          Effect.gen(function* () {
+            assert.deepStrictEqual([...(yield* admin.probes.statuses).values()], ["uploading"]);
+            return "unknown" as const;
+          }).pipe(Effect.orDie),
+        );
+        yield* admin.remove((yield* account("new")).id, false);
+        yield* admin.add({ name: "again", token: "x".repeat(64), accountNumber: undefined, currency: undefined }, target);
+        yield* TestClock.adjust("6 minutes");
         yield* worker.run;
         assert.lengthOf(uploads, 0);
         assert.deepStrictEqual([...(yield* admin.probes.statuses).values()], ["unknown"]);

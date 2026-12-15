@@ -42,6 +42,7 @@ ${frames.map((i) => `<tspan x="0" y="${15 + 20 * i}">${time(seconds - i)}</tspan
 };
 
 const probeText: Record<ProbeStatus, string> = {
+  uploading: "Submitting the test order. Refresh for results.",
   pending: "Payment check scheduled after activation. Refresh for results.",
   accepted: "Payment uploads confirmed. Decline the test order in Internetbanking.",
   denied: "Fio denied the payment upload.",
