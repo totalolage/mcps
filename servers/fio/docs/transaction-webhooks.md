@@ -31,8 +31,8 @@ The server encrypts the URL and credentials in SQLite using the existing OAuth d
 }
 ```
 
-3. Omit `bearerToken` for signature-only delivery. Use a separate bearer secret for receivers such as Grok. The server rejects non-public addresses and redirects for client destinations. Pass the returned `id` and the same account to `test_transaction_subscription`. This immediately sends a synthetic event, including while disabled. Check `delivered` and verify the routine recognizes test events. Tests bypass the filter and retry queue. `signatureScheme` is optional and defaults to `"standard"`; omit it for Standard Webhooks receivers. Set it to `"stripe"` only for a receiver that specifically verifies the `t=<ts>,v1=<hex>` format described below. Rotating the scheme on the same URL keeps the destination identity: pass the whole `endpoint` with the new scheme to `update_transaction_subscription`.
-4. Call `update_transaction_subscription` with `id`, the account and `enabled: true`. Supply only the settings to change. A supplied `filter` replaces the whole filter. To rotate credentials, supply the whole `endpoint` with the same URL. Omitting the bearer token in a replacement removes it. A URL change requires an empty pending queue and creates a new destination identity. Events from the previous identity cannot be replayed to the new URL. Disabling holds the queue and skips new arrivals. Resuming releases the queue. Changes apply to unseen movements. Queued payloads keep their original content.
+3. Choose the receiver's signature format. Omit `signatureScheme` for Standard Webhooks v1. For a Grok routine that verifies `t=<ts>,v1=<hex>`, set `signatureScheme` to `"stripe"` and omit `bearerToken`. Only supply a separate bearer token if the receiver requires one. The server rejects non-public addresses and redirects. Pass the returned `id` and the same account to `test_transaction_subscription`. This immediately sends a synthetic event, including while disabled. Check `delivered` and verify the routine recognizes test events. Tests bypass the filter and retry queue.
+4. Call `update_transaction_subscription` with `id`, the account and `enabled: true`. Supply only the settings to change. A supplied `filter` replaces the whole filter. To change signing formats or rotate credentials, supply the whole `endpoint` with the same URL and the signing secret. Omitting the scheme in a replacement resets it to `"standard"`. Omitting the bearer token removes it. Leaving out the entire `endpoint` preserves all destination settings. A URL change requires an empty pending queue and creates a new destination identity. Events from the previous identity cannot be replayed to the new URL. Disabling holds the queue and skips new arrivals. Resuming releases the queue. Changes apply to unseen movements. Queued payloads keep their original content.
 5. Call `delete_transaction_subscription` with the account and `id` to discard the rule, queued events and deduplication history. A POST already in flight may still complete.
 
 Creation defaults to enabled. Omit the filter or use `{}` to match all movements. Combine any of these fields with AND.
@@ -56,7 +56,7 @@ FIO_MCP_WEBHOOK_TARGETS: >-
   [{"name":"grok-income","accounts":["Business"],"url":"https://hooks.example.org/routines/income","secretRef":"file:/run/secrets/grok_income","signingSecretRef":"env:GROK_INCOME_SIGNING_KEY"}]
 ```
 
-For these named targets, configure separate bearer and signing secrets and exact account names. Restart after changing the target definitions. Use a new name for a new receiver, as changing an existing name's URL would redirect its queued deliveries. Earlier preview rules without an owner are paused on upgrade. Inspect them in admin before resuming or replacing them.
+Named targets always use Standard Webhooks v1. For these targets, configure separate bearer and signing secrets and exact account names. Restart after changing the target definitions. Use a new name for a new receiver, as changing an existing name's URL would redirect its queued deliveries. Earlier preview rules without an owner are paused on upgrade. Inspect them in admin before resuming or replacing them.
 
 ## Receive and verify a delivery
 
@@ -72,13 +72,13 @@ For manual verification under the default `"standard"` scheme, strip `whsec_` an
 
 ### Stripe-format signatures (`signatureScheme: "stripe"`)
 
-For receivers such as some Grok routines that expect a Stripe-style `webhook-signature`, set `endpoint.signatureScheme` to `"stripe"` on create or update. The server then sends the same JSON body and the same `webhook-id`, `Idempotency-Key` and `webhook-timestamp` headers, but changes only `webhook-signature` to:
+Set `endpoint.signatureScheme` to `"stripe"` on create or update to change the format of the `webhook-signature` header. The JSON body and other headers stay the same.
 
 ```
 webhook-signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">
 ```
 
-Verifiers must only need `webhook-signature`: `webhook-id` and `webhook-timestamp` stay available for idempotency and debugging, but the `t=` field inside the signature is authoritative. The HMAC key is the sender's secret used as a raw string — the full `whsec_...` value as stored, taken as UTF-8 bytes, **not** the base64-decoded suffix. Compute HMAC-SHA256 over the UTF-8 bytes of `<t>.` followed by the **exact body bytes**, hex-encode, compare in constant time, and reject stale or future timestamps outside a short tolerance.
+Read `t` from `webhook-signature` and reject timestamps outside a short tolerance. Use the full stored `whsec_...` string as the UTF-8 HMAC key, including the prefix and any base64 padding. Compute HMAC-SHA256 over the UTF-8 bytes of `<t>.` followed by the **exact body bytes**. Compare the hex digest with `v1` in constant time. After verification, deduplicate using `deliveryId` from the signed body. This scheme leaves the separate ID and timestamp headers outside the signature.
 
 ### Payload
 
