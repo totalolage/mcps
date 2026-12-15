@@ -14,10 +14,20 @@ interface EventRow {
   readonly id: string;
 }
 
-interface EventSnapshot {
+export interface EventSnapshot {
   /** The immutable grant-bound source identity. Never sent to the client. */
   readonly source: string;
   readonly read: Effect.Effect<ReadonlyArray<EventRow>, string>;
+  /**
+   * Optional change signal for subscriptions. A stream acquires it once per
+   * URI before its first read and closes the scope when the stream ends.
+   * The returned wait completes after the next source change since
+   * acquisition or since the previous wait completed. The provider buffers
+   * and coalesces changes, and an interrupted wait must not drop one. When
+   * every subscribed snapshot has a watch, streams read only after a change
+   * instead of on a fixed interval. resources/read never acquires it.
+   */
+  readonly watch?: Effect.Effect<Effect.Effect<void>, never, Scope.Scope> | undefined;
 }
 
 export interface EventResource {
@@ -101,6 +111,7 @@ interface WatchedResource {
   readonly uri: string;
   readonly source: string;
   readonly seen: Map<string, number>;
+  readonly changed: Effect.Effect<void> | undefined;
 }
 
 function hasNewRows(seen: Map<string, number>, rows: ReadonlyArray<EventRow>, now: number) {
@@ -134,8 +145,15 @@ const listenForEvents = (nativeListen: Listen, send: Send, events: EventResource
       }),
       Effect.filterOrFail((current) => current.subject === principal.subject, () => "The subscription authorization changed."),
     );
+    // Change watches belong to this stream's scope, so they are released on
+    // completion, errors, disconnects and authorization loss. Acquiring them
+    // before the initial read keeps changes after the baseline from being lost.
     const watched = yield* Effect.forEach(uris, (uri) =>
-      Effect.map(events.open(uri, principal), (snapshot): WatchedResource => ({ uri, source: snapshot.source, seen: new Map() })),
+      Effect.flatMap(events.open(uri, principal), ({ source, watch }) =>
+        watch === undefined
+          ? Effect.sync((): WatchedResource => ({ uri, source, seen: new Map(), changed: undefined }))
+          : Effect.map(watch, (changed): WatchedResource => ({ uri, source, seen: new Map(), changed })),
+      ),
     ).pipe(
       Effect.mapError((message) => ({ code: -32602, message })),
     );
@@ -163,9 +181,13 @@ const listenForEvents = (nativeListen: Listen, send: Send, events: EventResource
       Deferred.await(authorizationFailed),
     ).pipe(Effect.catch(end));
 
+    const changes = watched.flatMap(({ changed }) => (changed === undefined ? [] : [changed]));
+    const nextCheck =
+      changes.length > 0 && changes.length === watched.length ? Effect.raceAll(changes) : Effect.sleep(pollInterval);
+
     const poll = Effect.gen(function* () {
       while (true) {
-        yield* Effect.sleep(pollInterval);
+        yield* nextCheck;
         const sources = yield* resolveAll;
         const results = yield* Effect.forEach(
           sources,
@@ -204,7 +226,7 @@ const listenForEvents = (nativeListen: Listen, send: Send, events: EventResource
       );
     });
     return yield* Effect.raceFirst(listen, watchAuthorization);
-  });
+  }, Effect.scoped);
 
 /**
  * Effect owns the POST stream, acknowledgment, cancellation and ordinary list

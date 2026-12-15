@@ -244,9 +244,10 @@ describe("HTTP transport", () => {
         Effect.promise(() =>
           client.callTool({
             name: "get_transactions",
-            arguments: { account: "main", dateFrom: "2026-01-01", dateTo: "2026-01-31" },
+            arguments: { account: "main", dateFrom: client === first ? "2026-01-01" : "2026-01-02", dateTo: "2026-01-31" },
           }),
         );
+      // Different ranges prevent the shared /periods lookup from joining the two calls.
       // Whichever call reaches the limiter first holds the token's slot until
       // released; with maxWait 0 the other fails fast. Separate limiters
       // would let both through.

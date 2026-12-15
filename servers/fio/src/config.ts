@@ -188,7 +188,6 @@ export const DEFAULT_BASE_URL = "https://fioapi.fio.cz/v1/rest";
 export const DEFAULT_RATE_LIMIT_INTERVAL_MS = 30_000;
 /** FIO allows one request per token every 30 s; the environment cannot configure less. */
 export const MIN_RATE_LIMIT_INTERVAL_MS = 30_000;
-export const DEFAULT_MAX_WAIT_MS = 25_000;
 export const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
 /** Largest response body FioApi reads. Not read from the environment. */
 export const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
@@ -521,17 +520,18 @@ export const loadConfig = Effect.fn("config.load")(function* () {
       "FIO_DB_PATH is not set and neither XDG_DATA_HOME nor HOME is, so the OAuth clients and tokens have no location",
     );
   }
+  const rateLimitIntervalMs = yield* intVar(
+    "FIO_RATE_LIMIT_INTERVAL_MS",
+    DEFAULT_RATE_LIMIT_INTERVAL_MS,
+    MIN_RATE_LIMIT_INTERVAL_MS,
+    " (FIO allows one request per token every 30 s)",
+  );
   const config: AppConfigShape = {
     accounts,
     secrets: accounts.map((a) => a.token),
     baseUrl,
-    rateLimitIntervalMs: yield* intVar(
-      "FIO_RATE_LIMIT_INTERVAL_MS",
-      DEFAULT_RATE_LIMIT_INTERVAL_MS,
-      MIN_RATE_LIMIT_INTERVAL_MS,
-      " (FIO allows one request per token every 30 s)",
-    ),
-    maxWaitMs: yield* intVar("FIO_MAX_WAIT_MS", DEFAULT_MAX_WAIT_MS, 0),
+    rateLimitIntervalMs,
+    maxWaitMs: yield* intVar("FIO_MAX_WAIT_MS", rateLimitIntervalMs, 0),
     requestTimeoutMs: yield* intVar("FIO_REQUEST_TIMEOUT_MS", DEFAULT_REQUEST_TIMEOUT_MS, 1),
     maxResponseBytes: MAX_RESPONSE_BYTES,
     transport,

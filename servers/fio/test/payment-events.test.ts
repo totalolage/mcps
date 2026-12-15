@@ -3,10 +3,13 @@ import { LOCAL_PRINCIPAL, type Principal } from "@mcps/core/transport/principal.
 import { Deferred, Effect, Fiber, Redacted, Ref } from "effect";
 import { TestClock } from "effect/testing";
 import { Accounts, makeAccounts, toAccount } from "../src/accounts.js";
+import { Transactions } from "../src/cache/service.js";
+import { AppConfig } from "../src/config.js";
 import { FioServerError } from "../src/errors.js";
 import { makePaymentEvents } from "../src/mcp/payment-events.js";
 import { SCOPE_READ } from "../src/mcp/permissions.js";
 import { normalizeTransaction, type Transaction } from "../src/statement.js";
+import { config } from "./support/cache.js";
 import { fakeFio, type PeriodsScript, STATEMENT } from "./support/fio-api.js";
 
 const account = (name: string, token: string, id = name) =>
@@ -34,7 +37,12 @@ const statement = (...transactions: Transaction[]) => ({ ...STATEMENT, transacti
 const setup = Effect.fnUntraced(function* (script: PeriodsScript) {
   const accounts = yield* makeAccounts([primary, secondary]);
   const fio = yield* fakeFio(script);
-  const events = yield* makePaymentEvents().pipe(Effect.provideService(Accounts, accounts), Effect.provide(fio.layer));
+  const events = yield* makePaymentEvents().pipe(
+    Effect.provide(Transactions.Disabled),
+    Effect.provideService(Accounts, accounts),
+    Effect.provideService(AppConfig, config()),
+    Effect.provide(fio.layer),
+  );
   return { accounts, events, calls: fio.calls };
 });
 
