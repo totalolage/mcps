@@ -100,6 +100,7 @@ Names are trimmed and must be 1–64 Unicode code points with no control, format
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `FIO_MCP_WEBHOOK_TARGETS` | unset | Operator-approved HTTPS destinations, allowed account names and bearer secret references. See [Transaction webhooks](docs/transaction-webhooks.md). |
 | `FIO_MCP_MARKER_TOOLS` | `enabled` | `disabled` removes `get_new_transactions` and `set_download_marker`, the two tools that move the token's server-side download marker. Over HTTP they are no longer listed and a call answers "You don't have permissions to do that."; over stdio they are not registered at all. Any other value stops the start. |
 
 Disable them unless an agent needs `/last`. The marker is shared with every other program that uses the token, and the cache never needs it.
@@ -254,6 +255,12 @@ Subscribe to booked account movements with [MCP event subscriptions](../../READM
 All filters are optional and combine with AND. For example, `fio://payments/main?direction=out&currency=CZK&minAmount=500` watches outgoing CZK movements of at least 500 on `main`.
 
 The server polls Fio's read-only `/periods` endpoint for today and the previous six Prague calendar days. It uses the shared per-token rate limiter at background priority and reuses each successful snapshot for 30 seconds. Polling leaves Fio's download marker untouched and works with the local cache disabled. The filtered resource returns movement IDs, dates, signed amounts, directions, currencies, variable symbols, and counterparty account identifiers.
+
+## Transaction webhooks
+
+For delivery while no MCP client is connected, configure [transaction webhooks](docs/transaction-webhooks.md). The running server polls booked movements without moving the download marker. It persists subscriptions, movement IDs and pending deliveries in SQLite. The tools are available only when the operator configures a target.
+
+Use `list_transaction_subscriptions` to discover target names and check delivery status. Use `create_transaction_subscription`, `update_transaction_subscription`, `test_transaction_subscription` and `delete_transaction_subscription` to manage the account’s subscriptions. Receivers must deduplicate by `deliveryId` and ignore `test: true` for real actions.
 
 ## Payment safety
 
