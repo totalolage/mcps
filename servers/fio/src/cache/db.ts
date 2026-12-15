@@ -9,6 +9,7 @@ import { ACCOUNT_MIGRATIONS } from "../account-migrations.js";
 import { AppConfig } from "../config.js";
 import { CacheError, InvalidInput } from "../errors.js";
 import { PAYMENT_MIGRATIONS } from "../payment-ledger.js";
+import { WEBHOOK_MIGRATIONS } from "../webhooks/store.js";
 
 /**
  * The server's SQLite file (FIO_DB_PATH). It holds the transaction cache,
@@ -172,6 +173,7 @@ export const SERVER_MIGRATIONS: Migrations = {
     yield* sql`ALTER TABLE oauth_grants ADD COLUMN payee_allowlist_json TEXT`;
   }),
   ...PAYMENT_MIGRATIONS,
+  ...WEBHOOK_MIGRATIONS,
 };
 
 /**

@@ -16,6 +16,7 @@ import { PermissionDenied } from "../errors.js";
  *
  * fio:read     every tool, including sync and the download marker
  * fio:payments additionally needed by preview_payment_orders and submit_payment_orders
+ * fio:webhooks additionally needed by the transaction subscription tools (WEBHOOK_TOOLS)
  *
  * Tools that act on an account also need that account in the grant. Grants
  * name accounts by token fingerprint, never by display name: renaming an
@@ -32,13 +33,29 @@ import { PermissionDenied } from "../errors.js";
 
 export const SCOPE_READ = "fio:read";
 export const SCOPE_PAYMENTS = "fio:payments";
-export const SCOPES = [SCOPE_READ, SCOPE_PAYMENTS] as const;
+export const SCOPE_WEBHOOKS = "fio:webhooks";
+export const SCOPES = [SCOPE_READ, SCOPE_PAYMENTS, SCOPE_WEBHOOKS] as const;
 
 export const READ: ReadonlyArray<string> = [SCOPE_READ];
 export const PAYMENTS: ReadonlyArray<string> = [SCOPE_READ, SCOPE_PAYMENTS];
+export const WEBHOOK_SCOPES: ReadonlyArray<string> = [SCOPE_READ, SCOPE_WEBHOOKS];
 
 /** Tools that need fio:payments; their handlers check PAYMENTS. */
 export const PAYMENT_TOOLS: ReadonlySet<string> = new Set(["preview_payment_orders", "submit_payment_orders"]);
+
+/**
+ * Tools that manage transaction subscriptions (src/mcp/webhook-tools.ts);
+ * they need fio:webhooks and their handlers check WEBHOOK_SCOPES. A
+ * subscription keeps sending transactions after the call, so the scope is
+ * an explicit consent choice, never granted by default.
+ */
+export const WEBHOOK_TOOLS: ReadonlySet<string> = new Set([
+  "create_transaction_subscription",
+  "list_transaction_subscriptions",
+  "update_transaction_subscription",
+  "delete_transaction_subscription",
+  "test_transaction_subscription",
+]);
 
 /**
  * Tools that move the token's download marker in the bank (state shared with
@@ -61,7 +78,11 @@ export const requireMarkerTools = (config: { readonly markerTools?: "enabled" | 
 export const ACCOUNTLESS_TOOLS: ReadonlySet<string> = new Set(["get_server_status", "get_cache_status"]);
 
 /** The scopes a tool needs to be listed and called. */
-export const toolScopes = (name: string): ReadonlyArray<string> => (PAYMENT_TOOLS.has(name) ? PAYMENTS : READ);
+export const toolScopes = (name: string): ReadonlyArray<string> => {
+  if (PAYMENT_TOOLS.has(name)) return PAYMENTS;
+  if (WEBHOOK_TOOLS.has(name)) return WEBHOOK_SCOPES;
+  return READ;
+};
 
 /** For HTTP `tools/list`: the scopes above, ACCOUNTLESS_TOOLS, and the `account` parameter. */
 export const TOOL_POLICY: ToolPolicyShape = {

@@ -17,7 +17,20 @@ import { MCP_PROTOCOLS, SERVER_INFO, ToolsLive } from "../src/app.js";
 import type { AppConfigShape, HttpTransportConfig } from "../src/config.js";
 import { makeCacheToolkit } from "../src/mcp/cache-tools.js";
 import { makeFioToolkit } from "../src/mcp/fio-tools.js";
-import { ACCOUNTLESS_TOOLS, PAYMENT_TOOLS, SCOPE_PAYMENTS, SCOPE_READ, TOOL_POLICY } from "../src/mcp/permissions.js";
+import {
+  ACCOUNTLESS_TOOLS,
+  PAYMENT_TOOLS,
+  PAYMENTS,
+  READ,
+  SCOPE_PAYMENTS,
+  SCOPE_READ,
+  SCOPE_WEBHOOKS,
+  TOOL_POLICY,
+  toolScopes,
+  WEBHOOK_SCOPES,
+  WEBHOOK_TOOLS,
+} from "../src/mcp/permissions.js";
+import { makeWebhookToolkit } from "../src/mcp/webhook-tools.js";
 import { ACCOUNT_NAMES, FIO_TOKEN, SAVINGS_TOKEN, testConfig, testServices } from "./support/transport.js";
 
 const MAIN = tokenFingerprint(Redacted.make(FIO_TOKEN));
@@ -264,6 +277,27 @@ describe("grantedTools", () => {
   it("lists exactly the configured tools as read tools or payment tools", () => {
     assert.deepStrictEqual([...PAYMENT_TOOLS].sort(), ["preview_payment_orders", "submit_payment_orders"]);
     assert.deepStrictEqual([...READ_TOOLS, ...PAYMENT_TOOLS].sort(), ALL_TOOLS);
+  });
+
+  it("classifies exactly the subscription tools as webhook tools needing fio:read and fio:webhooks", () => {
+    assert.deepStrictEqual([...WEBHOOK_TOOLS].sort(), Object.keys(makeWebhookToolkit(ACCOUNT_NAMES).tools).sort());
+    assert.deepStrictEqual(WEBHOOK_SCOPES, [SCOPE_READ, SCOPE_WEBHOOKS]);
+    for (const name of WEBHOOK_TOOLS) assert.deepStrictEqual(toolScopes(name), WEBHOOK_SCOPES, name);
+    for (const name of PAYMENT_TOOLS) assert.deepStrictEqual(toolScopes(name), PAYMENTS, name);
+    for (const name of READ_TOOLS) assert.deepStrictEqual(toolScopes(name), READ, name);
+  });
+
+  it("lists the subscription tools only to a grant holding fio:webhooks", () => {
+    const tools = [...WEBHOOK_TOOLS].map((name) => tool(name, { account: { type: "string", enum: ["main"] } }));
+    const listed = (scopes: ReadonlyArray<string>) =>
+      grantedTools(tools, { subject: "x", scopes, resources: [MAIN] }, toResources(accounts), TOOL_POLICY).map((t) => t.name);
+    assert.deepStrictEqual(listed([SCOPE_READ]), []);
+    assert.deepStrictEqual(listed([SCOPE_READ, SCOPE_PAYMENTS]), []);
+    assert.deepStrictEqual(listed([SCOPE_WEBHOOKS]), []);
+    assert.deepStrictEqual(listed([SCOPE_READ, SCOPE_WEBHOOKS]), [...WEBHOOK_TOOLS]);
+    // The account check still applies: a webhooks grant on another account lists none.
+    const other: Principal = { subject: "x", scopes: WEBHOOK_SCOPES, resources: [SAVINGS] };
+    assert.deepStrictEqual(grantedTools(tools, other, toResources(accounts), TOOL_POLICY), []);
   });
 
   it("hides a tool whose account parameter has no enum to narrow", () => {

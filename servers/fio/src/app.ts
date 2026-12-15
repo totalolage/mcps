@@ -18,11 +18,13 @@ import { CACHE_INSTRUCTIONS, CacheToolsLive } from "./mcp/cache-tools.js";
 import { FioToolsLive, SERVER_INSTRUCTIONS } from "./mcp/fio-tools.js";
 import { makePaymentEvents } from "./mcp/payment-events.js";
 import { ConfiguredToolPolicy } from "./mcp/tool-policy.js";
+import { WebhookToolsLive } from "./mcp/webhook-tools.js";
 import { listClientsCommand, resetAdminPasswordCommand, revokeAllTokensCommand, revokeClientCommand } from "./oauth/cli.js";
 import { PaymentControls } from "./payment-controls.js";
 import { RateLimiter } from "./rate-limiter.js";
 import { LoggerLive, RedactorLive } from "./redaction.js";
 import { authFromConfig, TRUSTED_PROXIES_SETTING } from "./transport/auth.js";
+import { Webhooks } from "./webhooks/service.js";
 
 export { CommandFailed, hashPasswordCommand } from "./oauth/cli.js";
 
@@ -66,6 +68,7 @@ export const ServicesLive = Layer.mergeAll(
 
 /** Tool registrations, re-registered (with `tools/list_changed`) when the accounts change. */
 export const ToolsLive = Layer.mergeAll(FioToolsLive, CacheToolsLive, ToolListChangesLive);
+const AppToolsLive = Layer.merge(ToolsLive, WebhookToolsLive);
 
 /**
  * Long-running background work: startup and periodic cache sync, and
@@ -77,13 +80,13 @@ export const BackgroundLive = Layer.mergeAll(CacheSyncLive, AccountChangesLive);
 
 /** Tools and background work on a shared services graph, behind a transport. */
 const withServices = <A, E, R>(transport: Layer.Layer<A, E, R>) =>
-  Layer.mergeAll(transport, BackgroundLive).pipe(Layer.provide(ServicesLive));
+  Layer.mergeAll(transport, BackgroundLive).pipe(Layer.provide(Webhooks.Live), Layer.provide(ServicesLive));
 
 // stdio has one trusted local client: full access, captured when the tools register.
 export const StdioAppLive = withServices(
   Layer.unwrap(
     Effect.map(makePaymentEvents(), (events) =>
-      ToolsLive.pipe(
+      AppToolsLive.pipe(
         Layer.provide(LocalPrincipalLive),
         Layer.provide(layerStdio(SERVER_INFO, events)),
         Layer.provide(NodeStdio.layer),
@@ -96,7 +99,7 @@ export const HttpAppLive = (config: HttpTransportConfig) =>
   withServices(
     Layer.unwrap(
       Effect.map(makePaymentEvents(), (events) =>
-        serveHttp(ToolsLive, authFromConfig, SERVER_INFO, { ...config, trustedProxiesSetting: TRUSTED_PROXIES_SETTING }, events),
+        serveHttp(AppToolsLive, authFromConfig, SERVER_INFO, { ...config, trustedProxiesSetting: TRUSTED_PROXIES_SETTING }, events),
       ),
     ),
   );

@@ -13,16 +13,18 @@ import type { SqlClient } from "effect/sql";
 import { makeSettingsStore } from "../account-store.js";
 import { Accounts } from "../accounts.js";
 import type { Transactions } from "../cache/service.js";
+import type { AppConfig } from "../config.js";
 import type { FioApi } from "../fio-api.js";
 import { FIO_APP } from "../identity.js";
 import type { PaymentControls } from "../payment-controls.js";
 import { makeAccountsTab } from "./accounts-tab.js";
 import { makePaymentsTab } from "./payments-tab.js";
+import { makeSubscriptionsTab } from "./subscriptions-tab.js";
 
 /**
  * fio-mcp's admin UI: core's sign-in, clients and password tabs, named for
  * fio-mcp, plus the Fio accounts tab (first), the payments tab (after the
- * clients). The changed admin password hash lives in `server_settings`.
+ * clients) and the transaction subscriptions tab. The changed admin password hash lives in `server_settings`.
  */
 
 export const FIO_ADMIN: AdminApp = {
@@ -42,12 +44,12 @@ export const AdminLive = (
 ): Layer.Layer<
   never,
   never,
-  HttpRouter.HttpRouter | SqlClient.SqlClient | Accounts | AdminPassword | FioApi | Transactions | PaymentControls
+  HttpRouter.HttpRouter | SqlClient.SqlClient | Accounts | AdminPassword | AppConfig | FioApi | Transactions | PaymentControls
 > =>
   CoreAdminLive(
     settings,
     FIO_ADMIN,
-    Effect.all([makeAccountsTab(settings.dataKey), makePaymentsTab()]),
+    Effect.all([makeAccountsTab(settings.dataKey), makePaymentsTab(), makeSubscriptionsTab()]),
   ).pipe(Layer.provide(Accounts.resources));
 
 /** The changed admin password's hash, as the `admin_password_hash` setting. */

@@ -100,6 +100,7 @@ Names are trimmed and must be 1–64 Unicode code points with no control, format
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `FIO_MCP_WEBHOOK_TARGETS` | unset | Optional named HTTPS destinations with account restrictions and secret references. Clients can supply their own destinations without this setting. See [Transaction webhooks](docs/transaction-webhooks.md). |
 | `FIO_MCP_MARKER_TOOLS` | `enabled` | `disabled` removes `get_new_transactions` and `set_download_marker`, the two tools that move the token's server-side download marker. Over HTTP they are no longer listed and a call answers "You don't have permissions to do that."; over stdio they are not registered at all. Any other value stops the start. |
 
 Disable them unless an agent needs `/last`. The marker is shared with every other program that uses the token, and the cache never needs it.
@@ -255,6 +256,12 @@ All filters are optional and combine with AND. For example, `fio://payments/main
 
 The server polls Fio's read-only `/periods` endpoint for today and the previous six Prague calendar days. It uses the shared per-token rate limiter at background priority and reuses each successful snapshot for 30 seconds. Polling leaves Fio's download marker untouched and works with the local cache disabled. The filtered resource returns movement IDs, dates, signed amounts, directions, currencies, variable symbols, and counterparty account identifiers.
 
+## Transaction webhooks
+
+For delivery while no MCP client is connected, configure [transaction webhooks](docs/transaction-webhooks.md). Existing cache writes queue matching movements in SQLite. Notification timing follows the existing sync schedule. Enable the cache and keep the server running for automatic delivery and retries. With OAuth, grant the client `fio:webhooks` and access to the account. It can then register a public HTTPS endpoint with a Standard Webhooks signing key and optional bearer token at runtime. No per-destination configuration or restart is required.
+
+Use `list_transaction_subscriptions` to check delivery status and discover any named targets. Use `create_transaction_subscription`, `update_transaction_subscription`, `test_transaction_subscription` and `delete_transaction_subscription` to manage the account’s subscriptions. Receivers must deduplicate by `deliveryId` and ignore `test: true` for real actions.
+
 ## Payment safety
 
 - **fio-mcp never executes a payment.** An imported batch only waits in Internetbanking until an authorized person signs it there (SMS or Fio signature); FIO processes nothing before that. This signature is the one control that holds whatever the model believes, and every check below sits in front of it, not in its place. Never turn on a FIO setting that would let API batches run without a signature, if FIO ever offers one. Treat an upload as real anyway: it creates a pending batch in the bank. The `submit_payment_orders` description and its `nextStep` text say the same to the model.
@@ -292,6 +299,8 @@ It deletes rows whose Prague date is before that day and prints how many. A cut-
 ## Rate limiting
 
 FIO allows **one request per token every 30 seconds**, for any operation, and answers HTTP 409 otherwise.
+
+Transaction webhooks make **zero additional Fio requests**. They never touch the download marker. Existing cache sync, interactive reads and MCP payment event subscriptions keep their usual request budgets.
 
 - Each token has one dispatcher with two FIFO queues. Tool calls (interactive) go before cache sync requests (background), so a long backfill never sits ahead of your question. Request starts are at least `FIO_RATE_LIMIT_INTERVAL_MS` apart. Accounts that share a token share the dispatcher, and so do all MCP sessions of one server process.
 - Steady tool calls cannot starve sync. The next sync request in line takes the next slot once 2 tool calls have started ahead of it or it has waited two intervals (60 s by default), whichever comes first. Both count from its arrival or the previous sync request's start, whichever is later, so with the default interval it starts within about 90 s unless a 409 blocks the token. A tool call whose slot it takes gets the slot after, or fails fast if that is past its budget.
@@ -428,7 +437,7 @@ HTTP mode is protected by OAuth, with fio-mcp as its own authorization server (M
 
 Add `https://<host>/mcp` (for example `https://fio.home.arpa/mcp`) as a remote MCP server in your client. The client opens the sign-in page; enter the admin password, then choose on the consent page, which shows the client's name and redirect URI:
 
-- **Scopes.** `fio:read` covers every reading tool, the cache tools, sync, and the download marker. `fio:payments` additionally allows `preview_payment_orders` and `submit_payment_orders`. Its box starts unticked, so payments are granted only when you tick it.
+- **Scopes.** `fio:read` covers every reading tool, the cache tools, sync, and the download marker. `fio:payments` additionally allows `preview_payment_orders` and `submit_payment_orders`. The separate `fio:webhooks` scope allows a client to forward full transactions to public HTTPS receivers it chooses. Both optional boxes start unticked. Revoking the grant stops its webhook deliveries.
 - **Accounts** the client may use.
 
 Check the redirect URI before you approve: the client's name is whatever the client registered, and only the redirect URI shows where the authorization goes.
@@ -451,7 +460,7 @@ HTTP sessions list only what the grant allows; stdio lists everything. Without `
 | `/revoke` | Token revocation (RFC 7009) |
 | `/mcp` | MCP; `Authorization: Bearer <access token>`. Without a valid token: 401 with `WWW-Authenticate: Bearer resource_metadata="<public url>/.well-known/oauth-protected-resource/mcp", scope="fio:read"`, with no `error` when `Authorization` is missing or empty, `, error="invalid_request"` when it is not a Bearer token, and `, error="invalid_token"` for a token that is unknown, expired, revoked or issued for another resource |
 
-- **Clients** register without a secret. Redirect URIs must be https, or http on a loopback address (`127.0.0.1`, `[::1]`, `localhost`) on any port; they must match exactly except for the loopback port. Client ID metadata documents are not supported, because the server never fetches URLs. At most 100 clients and 20 registrations per hour; a client that never completes a sign-in is removed after an hour, and one without a live grant 24 hours after its last use.
+- **Clients** register without a secret. Redirect URIs must be https, or http on a loopback address (`127.0.0.1`, `[::1]`, `localhost`) on any port; they must match exactly except for the loopback port. Client ID metadata documents are not supported, because the server never fetches client metadata URLs. At most 100 clients and 20 registrations per hour; a client that never completes a sign-in is removed after an hour, and one without a live grant 24 hours after its last use.
 - **Tokens** are random and stored only as SHA-256 hashes. Authorization codes are single-use and live 60 s; access tokens 1 hour; refresh tokens 30 days, rotated on every use. Reusing an old refresh token or an authorization code revokes the whole grant. Tokens are bound to the audience `<public url>/mcp`, and every token request, refresh included, must name it as `resource`.
 - **MCP sessions** are bound to the grant that opened them; another grant presenting the session id gets 404. Each grant may hold 32 sessions and the server 1,000. When full, a session unused for an hour is ended (its id then answers 404) to make room; otherwise new sessions are refused (429 for the grant, 503 for the server).
 - **Limits on /mcp:** request bodies up to 1 MiB (413 beyond; a 100-order payment import is about 100 KB), initialize requests up to 64 KiB, and 16 requests in progress per grant (429).
@@ -477,6 +486,7 @@ With OAuth over HTTP, `https://<host>/admin` manages the server. It has these pa
 - **Accounts** (`/admin`): add an account (name, FIO token, optionally account number and currency), rename it, replace its token, remove it, and test its token. Tokens go into a write-only password field and are shown only as their last four characters. The token test makes one read-only FIO call (`lastStatement`, the latest statement's number), which never moves the `last` download marker; it goes through the token's rate limiter like a tool call, so a second test within 30 s answers "Rate limited" at once. A passed test shows that FIO accepts the token for reading, not whether it may submit payment orders. Removing asks whether to keep the account's cached transactions (the default; they are used again if the same token or bank account comes back) or delete them. Deleting covers the bank accounts that any token the account has had is linked to, including tokens it replaced. It keeps a bank account when another account has or had a token for it, the same token included (another account using the same token keeps what that token cached, and the rest is still deleted); the confirmation names that account. The server has recorded each account's tokens since the upgrade that added token history, starting from the token each account had then. Cached bank accounts that no configured account's token is linked to are left alone, and the confirmation counts them without giving a reason, because several things lead there: for example data cached only under a token an account replaced before that upgrade, data kept when an account was removed, or data downloaded by a token that FIO later reported for a different bank account.
 - **Connected clients** (`/admin/clients`): every registered OAuth client with its redirect URIs, registration and last authorization, and its live authorizations: scopes, accounts by their current name (tokens replaced or removed since are counted, not named), when it was authorized and when it last used `/mcp` (to the minute). Revoke one authorization, remove a client with all its tokens, or revoke everything.
 - **Admin password** (`/admin/password`): see [Admin password](#admin-password).
+- **Subscriptions** (`/admin/subscriptions`) shows transaction filters, destination names and delivery status. Pause, resume, test or delete a rule, inspect payloads and attempts, or request redelivery.
 - **Payments** (`/admin/payments`): the [payment audit log](#payment-audit-log).
 
 Names follow the same rules as `FIO_ACCOUNTS`: trimmed, 1–64 code points, no control, format or line-separator characters, unique ignoring case. Error messages name the field and rule, never the value.
@@ -784,5 +794,5 @@ Tests mock HTTP and make no network calls.
 - HTTP sessions receive `notifications/tools/list_changed` only with their next tool call's response: Effect's Streamable HTTP endpoint has no GET event stream. See [Accounts at runtime](#accounts-at-runtime).
 - Admin sessions live in memory and end when the server restarts.
 - A call without the needed scope answers the tool error "You don't have permissions to do that." instead of HTTP 403 `insufficient_scope` (MCP authorization's step-up flow). To widen a grant, remove and re-add the server in the client.
-- MCP authorization 2026-07-28 prefers Client ID Metadata Documents; fio-mcp supports only Dynamic Client Registration because it never fetches URLs.
+- MCP authorization 2026-07-28 prefers Client ID Metadata Documents; fio-mcp supports only Dynamic Client Registration because it never fetches client metadata URLs.
 - Effect's MCP server always sends all four tool annotation hints, so tools that previously omitted `destructiveHint`/`idempotentHint` now state them explicitly (with the same meaning).

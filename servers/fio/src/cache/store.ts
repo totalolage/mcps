@@ -1,5 +1,6 @@
 import { Effect, Option, Schema } from "effect";
 import { SqlClient } from "effect/sql";
+import type { SqlError } from "effect/sql/SqlError";
 import { type CacheError, FioResponseError } from "../errors.js";
 import type { NormalizedStatement, StatementInfo, Transaction } from "../statement.js";
 import { type DayRange, eachDay, intersect } from "./dates.js";
@@ -135,6 +136,12 @@ export interface CommitInput {
   readonly replace?: boolean | undefined;
   /** Sync state to persist in the same transaction. */
   readonly syncState?: SyncState | undefined;
+}
+
+/** Local state before writing this statement, after verifying the token binding. */
+export interface CommitContext {
+  readonly fingerprints: ReadonlySet<string>;
+  readonly firstSeen: ReadonlyMap<number, number>;
 }
 
 export interface CommitResult {
@@ -361,7 +368,10 @@ export interface PurgeOutcome {
  * sealed values: with encryption on, the rows the other filters select are
  * decrypted in memory and the same SQL runs over them (`plaintextSource`).
  */
-export const makeCacheStore = Effect.fn("CacheStore.make")(function* (sealing: CacheSealing = PLAINTEXT) {
+export const makeCacheStore = Effect.fn("CacheStore.make")(function* (
+  sealing: CacheSealing = PLAINTEXT,
+  onCommit?: (input: CommitInput, context: CommitContext) => Effect.Effect<void, SqlError>,
+) {
   const sql = yield* SqlClient.SqlClient;
   // The configuration requires the key with encryption on; reaching this is a bug.
   if (sealing.encrypt && sealing.dataKey === undefined) return yield* Effect.die(new CacheKeyMissing());
@@ -634,6 +644,20 @@ export const makeCacheStore = Effect.fn("CacheStore.make")(function* (sealing: C
           const rows = statement.transactions.filter(
             (tx): tx is Transaction & { id: number; date: string } => tx.id !== null && tx.date !== null,
           );
+          if (onCommit && rows.length) {
+            // Different tokens can sync the same bank account. Its cache is shared.
+            const bindings = yield* sql<{ token_fingerprint: string }>`
+              SELECT token_fingerprint FROM bindings WHERE account_key = ${accountKey}
+            `;
+            const cached = yield* sql<{ movement_id: number; first_seen_at: number }>`
+              SELECT movement_id, first_seen_at FROM transactions WHERE account_key = ${accountKey}
+                AND movement_id IN (SELECT value FROM json_each(${JSON.stringify(rows.map((tx) => tx.id))}))
+            `;
+            yield* onCommit(input, {
+              fingerprints: new Set(bindings.map((row) => row.token_fingerprint)),
+              firstSeen: new Map(cached.map((row) => [row.movement_id, row.first_seen_at])),
+            });
+          }
           for (const batch of chunks(rows, ROW_BATCH)) {
             const records = yield* Effect.forEach(batch, (tx) => storedRecord(accountKey, tx, now));
             yield* sql`
