@@ -56,7 +56,7 @@ const accountCell = (row: SubscriptionRow) =>
     : escapeHtml(row.account);
 
 const destinationCell = (row: SubscriptionRow) =>
-  `<strong>${escapeHtml(row.destination)}</strong>${row.reachable ? "" : `<br><span class="unlisted">not configured for this account</span>`}`;
+  `<strong>${escapeHtml(row.destination)}</strong>${row.reachable ? "" : `<br><span class="unlisted">not configured for this account or grant inactive</span>`}`;
 
 const stateCell = (row: SubscriptionRow) =>
   `${row.enabled ? "<strong>enabled</strong>" : `<span class="muted">paused</span>`}<br><span class="muted">${row.pending} pending, ${row.dead} dead</span>`;
@@ -106,7 +106,7 @@ const filterForm = (page: SubscriptionsPage) => `<form method="get" action="${SU
 
 export const subscriptionsBody = (csrf: string, page: SubscriptionsPage): string =>
   `<h1>Transaction subscriptions</h1>
-<p class="muted">Subscriptions deliver filtered FIO movements to the HTTPS destinations in <code>FIO_MCP_WEBHOOK_TARGETS</code>. Addresses and secrets stay in the configuration. A test sends one synthetic payload now, even to a paused subscription, and is not recorded.</p>
+<p class="muted">Subscriptions deliver filtered FIO movements to signed HTTPS destinations. Client destinations show the host and a unique identifier. Credentials and URL paths stay private. A test sends one synthetic payload now, even to a paused subscription, and is not recorded.</p>
 ${page.targetsBroken ? `<p class="error" role="alert">FIO_MCP_WEBHOOK_TARGETS could not be read, so no destination is available here.</p>` : ""}
 ${filterForm(page)}
 ${

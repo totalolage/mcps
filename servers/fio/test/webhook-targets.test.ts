@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,7 +10,13 @@ import { FetchHttpClient, HttpClient, HttpClientError, type HttpClientRequest, H
 import { TestClock } from "effect/testing";
 import { Accounts, makeAccounts, toAccount } from "../src/accounts.js";
 import { ConfigError } from "../src/errors.js";
-import { type DeliveryResult, loadTargets, type Target, WEBHOOK_TARGETS_VAR, WEBHOOK_TIMEOUT_MS } from "../src/webhooks/targets.js";
+import {
+  type DeliveryResult,
+  loadTargets,
+  type Target,
+  WEBHOOK_TARGETS_VAR,
+  WEBHOOK_TIMEOUT_MS,
+} from "../src/webhooks/targets.js";
 import { PAY_TOKEN, READ_TOKEN } from "./fixtures.js";
 
 interface CapturedRequest {
@@ -130,7 +137,8 @@ const makeAccountsLayer = (names: ReadonlyArray<string> = ["Business", "Savings"
 const makeDynamicConfigProvider = (env: Record<string, string | undefined>) =>
   ConfigProvider.make((path) => {
     const key = path.map(String).join("_");
-    const value = Object.hasOwn(env, key) ? env[key] : undefined;
+    const configured = Object.hasOwn(env, key) ? env[key] : undefined;
+    const value = key === "TEST_SIGNING" ? `whsec_${Buffer.alloc(32, 7).toString("base64")}` : configured;
     return Effect.succeed(value === undefined || value === "" ? undefined : ConfigProvider.makeValue(value));
   });
 
@@ -207,12 +215,14 @@ describe("webhook targets", () => {
             {
               name: "  Accounting  ",
               url: "https://hooks.example.test/v1/fio?source=prod",
+              signingSecretRef: "env:TEST_SIGNING",
               secretRef: "env:UNSET_AT_LOAD_TIME",
               accounts: ["Business"],
             },
             {
               name: "Audit",
               url: "https://[2001:db8::1]:8443/hook",
+              signingSecretRef: "env:TEST_SIGNING",
               secretRef: `file:${missingFile}`,
               accounts: ["Business", "Savings"],
             },
@@ -241,6 +251,7 @@ describe("webhook targets", () => {
             {
               name: "hook",
               url: "https://hooks.example.test/fio",
+              signingSecretRef: "env:TEST_SIGNING",
               secretRef: "env:HOOK_SECRET",
               accounts: ["Business"],
               [sentinel]: true,
@@ -270,7 +281,13 @@ describe("webhook targets", () => {
         for (const name of badNames) {
           const message = yield* loadConfigError({
             [WEBHOOK_TARGETS_VAR]: JSON.stringify([
-              { name, url: "https://hooks.example.test/fio", secretRef: "env:S", accounts: ["Business"] },
+              {
+                name,
+                url: "https://hooks.example.test/fio",
+                signingSecretRef: "env:TEST_SIGNING",
+                secretRef: "env:S",
+                accounts: ["Business"],
+              },
             ]),
           });
           assert.include(message, `${WEBHOOK_TARGETS_VAR}[0].name`);
@@ -279,8 +296,20 @@ describe("webhook targets", () => {
 
         const duplicate = yield* loadConfigError({
           [WEBHOOK_TARGETS_VAR]: JSON.stringify([
-            { name: "Accounting", url: "https://hooks.example.test/a", secretRef: "env:S", accounts: ["Business"] },
-            { name: " accounting ", url: "https://hooks.example.test/b", secretRef: "env:S", accounts: ["Savings"] },
+            {
+              name: "Accounting",
+              url: "https://hooks.example.test/a",
+              signingSecretRef: "env:TEST_SIGNING",
+              secretRef: "env:S",
+              accounts: ["Business"],
+            },
+            {
+              name: " accounting ",
+              url: "https://hooks.example.test/b",
+              signingSecretRef: "env:TEST_SIGNING",
+              secretRef: "env:S",
+              accounts: ["Savings"],
+            },
           ]),
         });
         assert.include(duplicate, `${WEBHOOK_TARGETS_VAR}[1].name repeats the name of ${WEBHOOK_TARGETS_VAR}[0]`);
@@ -289,46 +318,54 @@ describe("webhook targets", () => {
       }),
     );
 
-    it.effect("rejects non-HTTPS URLs, credentials, fragments, whitespace, and malformed authorities without echoing them", () =>
-      Effect.gen(function* () {
-        const badUrls: ReadonlyArray<unknown> = [
-          "http://hooks.example.test/fio",
-          "http://127.0.0.1:8080/fio",
-          "http://localhost/fio",
-          "ftp://hooks.example.test/fio",
-          "/relative/path",
-          "https:hooks.example.test/fio",
-          "https:///path",
-          "https://user:pass@hooks.example.test/fio",
-          "https://user@hooks.example.test/fio",
-          "https://:pass@hooks.example.test/fio",
-          "https://@hooks.example.test/fio",
-          "https://:@hooks.example.test/fio",
-          "https://hooks.example.test/fio#secretfrag99",
-          "https://hooks.example.test/fio#",
-          " https://hooks.example.test/fio",
-          "https://hooks.example.test/fio ",
-          "https://hooks.exam\tple.test/fio",
-          "https://hooks.example.test:0/fio",
-          "https://hooks.example.test:/fio",
-          "https://hooks.example.test\\evil/fio",
-          "HTTPS://hooks.example.test/fio",
-          123,
-        ];
-        for (const url of badUrls) {
-          const message = yield* loadConfigError({
-            [WEBHOOK_TARGETS_VAR]: JSON.stringify([
-              { name: "hook", url, secretRef: "env:HOOK_SECRET", accounts: ["Business"] },
-            ]),
-          });
-          assert.include(message, `${WEBHOOK_TARGETS_VAR}[0].url`);
-          if (typeof url === "string") {
-            assert.notInclude(message, "example.test");
-            assert.notInclude(message, "pass");
-            assert.notInclude(message, "secretfrag99");
+    it.effect(
+      "rejects non-HTTPS URLs, credentials, fragments, whitespace, and malformed authorities without echoing them",
+      () =>
+        Effect.gen(function* () {
+          const badUrls: ReadonlyArray<unknown> = [
+            "http://hooks.example.test/fio",
+            "http://127.0.0.1:8080/fio",
+            "http://localhost/fio",
+            "ftp://hooks.example.test/fio",
+            "/relative/path",
+            "https:hooks.example.test/fio",
+            "https:///path",
+            "https://user:pass@hooks.example.test/fio",
+            "https://user@hooks.example.test/fio",
+            "https://:pass@hooks.example.test/fio",
+            "https://@hooks.example.test/fio",
+            "https://:@hooks.example.test/fio",
+            "https://hooks.example.test/fio#secretfrag99",
+            "https://hooks.example.test/fio#",
+            " https://hooks.example.test/fio",
+            "https://hooks.example.test/fio ",
+            "https://hooks.exam\tple.test/fio",
+            "https://hooks.example.test:0/fio",
+            "https://hooks.example.test:/fio",
+            "https://hooks.example.test\\evil/fio",
+            "HTTPS://hooks.example.test/fio",
+            123,
+          ];
+          for (const url of badUrls) {
+            const message = yield* loadConfigError({
+              [WEBHOOK_TARGETS_VAR]: JSON.stringify([
+                {
+                  name: "hook",
+                  url,
+                  signingSecretRef: "env:TEST_SIGNING",
+                  secretRef: "env:HOOK_SECRET",
+                  accounts: ["Business"],
+                },
+              ]),
+            });
+            assert.include(message, `${WEBHOOK_TARGETS_VAR}[0].url`);
+            if (typeof url === "string") {
+              assert.notInclude(message, "example.test");
+              assert.notInclude(message, "pass");
+              assert.notInclude(message, "secretfrag99");
+            }
           }
-        }
-      }),
+        }),
     );
 
     it.effect("rejects invalid secretRef values without echoing them", () =>
@@ -359,7 +396,13 @@ describe("webhook targets", () => {
         for (const secretRef of badRefs) {
           const message = yield* loadConfigError({
             [WEBHOOK_TARGETS_VAR]: JSON.stringify([
-              { name: "hook", url: "https://hooks.example.test/fio", secretRef, accounts: ["Business"] },
+              {
+                name: "hook",
+                url: "https://hooks.example.test/fio",
+                signingSecretRef: "env:TEST_SIGNING",
+                secretRef,
+                accounts: ["Business"],
+              },
             ]),
           });
           assert.include(message, `${WEBHOOK_TARGETS_VAR}[0].secretRef`);
@@ -386,7 +429,13 @@ describe("webhook targets", () => {
         for (const accounts of badAccounts) {
           const message = yield* loadConfigError({
             [WEBHOOK_TARGETS_VAR]: JSON.stringify([
-              { name: "hook", url: "https://hooks.example.test/fio", secretRef: "env:HOOK_SECRET", accounts },
+              {
+                name: "hook",
+                url: "https://hooks.example.test/fio",
+                signingSecretRef: "env:TEST_SIGNING",
+                secretRef: "env:HOOK_SECRET",
+                accounts,
+              },
             ]),
           });
           assert.include(message, `${WEBHOOK_TARGETS_VAR}[0].accounts`);
@@ -405,7 +454,7 @@ describe("webhook targets", () => {
         const secretVal = "whsec_never_leak_this_token_987654321";
         const { targets } = yield* loadWith({
           [WEBHOOK_TARGETS_VAR]: JSON.stringify([
-            { name: "routine", url: secretUrl, secretRef, accounts: ["Business"] },
+            { name: "routine", url: secretUrl, signingSecretRef: "env:TEST_SIGNING", secretRef, accounts: ["Business"] },
           ]),
           PRIVATE_HOOK_SECRET_VAR: secretVal,
         });
@@ -448,6 +497,7 @@ describe("webhook targets", () => {
             {
               name: "routine",
               url: "https://hooks.example.test/fio?env=prod",
+              signingSecretRef: "env:TEST_SIGNING",
               secretRef: "env:HOOK_TOKEN",
               accounts: ["Business"],
             },
@@ -473,6 +523,12 @@ describe("webhook targets", () => {
         assert.strictEqual(sent[0]?.headers.authorization, "Bearer whsec_initial_token");
         assert.strictEqual(sent[0]?.headers["content-type"], "application/json");
         assert.strictEqual(sent[0]?.headers["idempotency-key"], "sub_1:99");
+        assert.strictEqual(sent[0]?.headers["webhook-id"], "sub_1:99");
+        const timestamp = sent[0]?.headers["webhook-timestamp"];
+        const mac = createHmac("sha256", Buffer.alloc(32, 7))
+          .update(`sub_1:99.${timestamp}.${formattedBody}`)
+          .digest("base64");
+        assert.strictEqual(sent[0]?.headers["webhook-signature"], `v1,${mac}`);
         assert.isUndefined(sent[0]?.headers.traceparent);
         assert.isUndefined(sent[0]?.headers.b3);
 
@@ -494,6 +550,7 @@ describe("webhook targets", () => {
                 {
                   name: "file-target",
                   url: "https://hooks.example.test/fio",
+                  signingSecretRef: "env:TEST_SIGNING",
                   secretRef: `file:${secretPath}`,
                   accounts: ["Business"],
                 },
@@ -537,6 +594,7 @@ describe("webhook targets", () => {
             {
               name: "strict",
               url: "https://hooks.example.test/fio",
+              signingSecretRef: "env:TEST_SIGNING",
               secretRef: "env:HOOK_TOKEN",
               accounts: ["Business"],
             },
@@ -597,6 +655,7 @@ describe("webhook targets", () => {
               {
                 name: "no-redirects",
                 url: "https://hooks.example.test/fio",
+                signingSecretRef: "env:TEST_SIGNING",
                 secretRef: "env:HOOK_TOKEN",
                 accounts: ["Business"],
               },
@@ -635,6 +694,7 @@ describe("webhook targets", () => {
               {
                 name: "fetch-target",
                 url: "https://hooks.example.test/fio",
+                signingSecretRef: "env:TEST_SIGNING",
                 secretRef: "env:HOOK_TOKEN",
                 accounts: ["Business"],
               },
@@ -665,6 +725,7 @@ describe("webhook targets", () => {
               {
                 name: "redirected",
                 url: "https://hooks.example.test",
+                signingSecretRef: "env:TEST_SIGNING",
                 secretRef: "env:HOOK_TOKEN",
                 accounts: ["Business"],
               },
@@ -708,6 +769,7 @@ describe("webhook targets", () => {
               {
                 name: "stream-target",
                 url: "https://hooks.example.test/fio",
+                signingSecretRef: "env:TEST_SIGNING",
                 secretRef: "env:HOOK_TOKEN",
                 accounts: ["Business"],
               },
@@ -736,6 +798,7 @@ describe("webhook targets", () => {
               {
                 name: "slow",
                 url: "https://hooks.example.test/fio",
+                signingSecretRef: "env:TEST_SIGNING",
                 secretRef: "env:HOOK_TOKEN",
                 accounts: ["Business"],
               },
@@ -765,6 +828,7 @@ describe("webhook targets", () => {
               {
                 name: "interruptible",
                 url: "https://hooks.example.test/fio",
+                signingSecretRef: "env:TEST_SIGNING",
                 secretRef: "env:HOOK_TOKEN",
                 accounts: ["Business"],
               },
@@ -804,12 +868,14 @@ describe("webhook targets", () => {
               {
                 name: "env-hook",
                 url: secretUrl,
+                signingSecretRef: "env:TEST_SIGNING",
                 secretRef: "env:PRIVATE_WEBHOOK_KEY",
                 accounts: ["Business"],
               },
               {
                 name: "file-hook",
                 url: secretUrl,
+                signingSecretRef: "env:TEST_SIGNING",
                 secretRef: `file:${missingPath}`,
                 accounts: ["Business"],
               },
@@ -845,99 +911,116 @@ describe("webhook targets", () => {
       }),
     );
 
-    it.effect("sendDetailed reports HTTP status and a coarse reason without raw errors, URLs, response data, or secrets", () =>
-      Effect.gen(function* () {
-        const secretUrl = "https://detail-receiver.example.test/private-hook?token=urltok";
-        const secretToken = "whsec_detail_sensitive_555";
-        const redirectedResponse = new Response("", { status: 200 });
-        Object.defineProperty(redirectedResponse, "redirected", { value: true });
-        const mockHttp = yield* makeMockHttp([
-          { status: 201 },
-          { status: 204 },
-          { status: 302, headers: { location: "https://other.example.test/steal" } },
-          { response: redirectedResponse },
-          { status: 404, body: `receiver said ${secretToken}` },
-          { status: 503 },
-          { transportError: `ECONNREFUSED ${secretUrl} Bearer ${secretToken}` },
-          { defect: `boom ${secretUrl} ${secretToken}` },
-          { status: 200, delayMs: WEBHOOK_TIMEOUT_MS + 5_000 },
-        ]);
-        const env: Record<string, string | undefined> = {
-          [WEBHOOK_TARGETS_VAR]: JSON.stringify([
-            { name: "detailed", url: secretUrl, secretRef: "env:DETAIL_KEY", accounts: ["Business"] },
-          ]),
-          DETAIL_KEY: secretToken,
-        };
-        const { targets } = yield* loadWith(env, { httpLayer: mockHttp.layer });
-        const target = targets[0]!;
+    it.effect(
+      "sendDetailed reports HTTP status and a coarse reason without raw errors, URLs, response data, or secrets",
+      () =>
+        Effect.gen(function* () {
+          const secretUrl = "https://detail-receiver.example.test/private-hook?token=urltok";
+          const secretToken = "whsec_detail_sensitive_555";
+          const redirectedResponse = new Response("", { status: 200 });
+          Object.defineProperty(redirectedResponse, "redirected", { value: true });
+          const mockHttp = yield* makeMockHttp([
+            { status: 201 },
+            { status: 204 },
+            { status: 302, headers: { location: "https://other.example.test/steal" } },
+            { response: redirectedResponse },
+            { status: 404, body: `receiver said ${secretToken}` },
+            { status: 503 },
+            { transportError: `ECONNREFUSED ${secretUrl} Bearer ${secretToken}` },
+            { defect: `boom ${secretUrl} ${secretToken}` },
+            { status: 200, delayMs: WEBHOOK_TIMEOUT_MS + 5_000 },
+          ]);
+          const env: Record<string, string | undefined> = {
+            [WEBHOOK_TARGETS_VAR]: JSON.stringify([
+              {
+                name: "detailed",
+                url: secretUrl,
+                signingSecretRef: "env:TEST_SIGNING",
+                secretRef: "env:DETAIL_KEY",
+                accounts: ["Business"],
+              },
+            ]),
+            DETAIL_KEY: secretToken,
+          };
+          const { targets } = yield* loadWith(env, { httpLayer: mockHttp.layer });
+          const target = targets[0]!;
 
-        const results: DeliveryResult[] = [];
-        const record = (result: DeliveryResult) => {
-          results.push(result);
-          return result;
-        };
+          const results: DeliveryResult[] = [];
+          const record = (result: DeliveryResult) => {
+            results.push(result);
+            return result;
+          };
 
-        assert.deepStrictEqual(record(yield* target.sendDetailed(PAYLOAD)), { ok: true, status: 201, error: null });
-        assert.deepStrictEqual(record(yield* target.sendDetailed(PAYLOAD)), { ok: true, status: 204, error: null });
-        assert.deepStrictEqual(record(yield* target.sendDetailed(PAYLOAD)), {
-          ok: false,
-          status: 302,
-          error: "redirect_rejected",
-        });
-        assert.deepStrictEqual(record(yield* target.sendDetailed(PAYLOAD)), {
-          ok: false,
-          status: 200,
-          error: "redirect_rejected",
-        });
-        assert.deepStrictEqual(record(yield* target.sendDetailed(PAYLOAD)), {
-          ok: false,
-          status: 404,
-          error: "http_status",
-        });
-        assert.deepStrictEqual(record(yield* target.sendDetailed(PAYLOAD)), {
-          ok: false,
-          status: 503,
-          error: "http_status",
-        });
-        assert.deepStrictEqual(record(yield* target.sendDetailed(PAYLOAD)), {
-          ok: false,
-          status: null,
-          error: "transport_error",
-        });
-        assert.deepStrictEqual(record(yield* target.sendDetailed(PAYLOAD)), {
-          ok: false,
-          status: null,
-          error: "internal_error",
-        });
+          assert.deepStrictEqual(record(yield* target.sendDetailed(PAYLOAD)), { ok: true, status: 201, error: null });
+          assert.deepStrictEqual(record(yield* target.sendDetailed(PAYLOAD)), { ok: true, status: 204, error: null });
+          assert.deepStrictEqual(record(yield* target.sendDetailed(PAYLOAD)), {
+            ok: false,
+            status: 302,
+            error: "redirect_rejected",
+          });
+          assert.deepStrictEqual(record(yield* target.sendDetailed(PAYLOAD)), {
+            ok: false,
+            status: 200,
+            error: "redirect_rejected",
+          });
+          assert.deepStrictEqual(record(yield* target.sendDetailed(PAYLOAD)), {
+            ok: false,
+            status: 404,
+            error: "http_status",
+          });
+          assert.deepStrictEqual(record(yield* target.sendDetailed(PAYLOAD)), {
+            ok: false,
+            status: 503,
+            error: "http_status",
+          });
+          assert.deepStrictEqual(record(yield* target.sendDetailed(PAYLOAD)), {
+            ok: false,
+            status: null,
+            error: "transport_error",
+          });
+          assert.deepStrictEqual(record(yield* target.sendDetailed(PAYLOAD)), {
+            ok: false,
+            status: null,
+            error: "internal_error",
+          });
 
-        const fiber = yield* Effect.forkChild(target.sendDetailed(PAYLOAD));
-        yield* Effect.yieldNow;
-        yield* TestClock.adjust(WEBHOOK_TIMEOUT_MS);
-        assert.deepStrictEqual(record(yield* Fiber.join(fiber)), { ok: false, status: null, error: "timeout" });
+          const fiber = yield* Effect.forkChild(target.sendDetailed(PAYLOAD));
+          yield* Effect.yieldNow;
+          yield* TestClock.adjust(WEBHOOK_TIMEOUT_MS);
+          assert.deepStrictEqual(record(yield* Fiber.join(fiber)), { ok: false, status: null, error: "timeout" });
 
-        assert.deepStrictEqual(record(yield* target.sendDetailed("not-json")), {
-          ok: false,
-          status: null,
-          error: "invalid_payload",
-        });
-        env.DETAIL_KEY = undefined;
-        assert.deepStrictEqual(record(yield* target.sendDetailed(PAYLOAD)), {
-          ok: false,
-          status: null,
-          error: "secret_unavailable",
-        });
+          assert.deepStrictEqual(record(yield* target.sendDetailed("not-json")), {
+            ok: false,
+            status: null,
+            error: "invalid_payload",
+          });
+          env.DETAIL_KEY = undefined;
+          assert.deepStrictEqual(record(yield* target.sendDetailed(PAYLOAD)), {
+            ok: false,
+            status: null,
+            error: "secret_unavailable",
+          });
 
-        // No new requests: one HTTP request per attempt that reached the transport.
-        assert.lengthOf(yield* mockHttp.requests, 9);
+          // No new requests: one HTTP request per attempt that reached the transport.
+          assert.lengthOf(yield* mockHttp.requests, 9);
 
-        const serialized = JSON.stringify(results);
-        for (const fragment of ["detail-receiver", "private-hook", "urltok", secretToken, "ECONNREFUSED", "boom", "receiver said", "DETAIL_KEY"]) {
-          assert.notInclude(serialized, fragment);
-        }
-        for (const result of results) {
-          assert.deepStrictEqual(Object.keys(result), ["ok", "status", "error"]);
-        }
-      }),
+          const serialized = JSON.stringify(results);
+          for (const fragment of [
+            "detail-receiver",
+            "private-hook",
+            "urltok",
+            secretToken,
+            "ECONNREFUSED",
+            "boom",
+            "receiver said",
+            "DETAIL_KEY",
+          ]) {
+            assert.notInclude(serialized, fragment);
+          }
+          for (const result of results) {
+            assert.deepStrictEqual(Object.keys(result), ["ok", "status", "error"]);
+          }
+        }),
     );
   });
 });

@@ -7,9 +7,10 @@ import { FetchHttpClient } from "effect/http";
 import type { SqlError } from "effect/sql";
 import { type Account, Accounts } from "../accounts.js";
 import { AppConfig } from "../config.js";
+import { resolveTarget } from "../webhooks/destinations.js";
 import { makeWebhookStore, type Subscription } from "../webhooks/store.js";
 import { loadTargets, type Target } from "../webhooks/targets.js";
-import { belongsTo, openBody, sendTest, targetFor } from "../webhooks/worker.js";
+import { belongsTo, openBody, sendTest } from "../webhooks/worker.js";
 import {
   type EventView,
   eventsBody,
@@ -86,21 +87,21 @@ export const makeSubscriptionsTab = Effect.fn("SubscriptionsTab.make")(function*
 
   const accountOf = (list: ReadonlyArray<Account>, sub: Subscription) => list.find((account) => belongsTo(sub, account));
 
-  const rowOf = (list: ReadonlyArray<Account>, sub: Subscription): SubscriptionRow => {
+  const rowOf = Effect.fnUntraced(function* (list: ReadonlyArray<Account>, sub: Subscription) {
     const account = accountOf(list, sub);
     return {
       id: sub.id,
       revision: sub.revision,
       account: account?.name,
       destination: sub.target,
-      reachable: account !== undefined && targetFor(targets, account, sub.target) !== undefined,
+      reachable: (yield* store.authorized(sub)) && account !== undefined && resolveTarget(sub,account,targets,sealing.dataKey) !== undefined,
       filter: sub.filter,
       enabled: sub.enabled,
       pending: sub.pending,
       dead: sub.dead,
       createdAt: sub.createdAt,
-    };
-  };
+    } satisfies SubscriptionRow;
+  });
 
   const listPage = (query: URLSearchParams, offset: number) =>
     `${SUBSCRIPTIONS}?${new URLSearchParams([...[...query].filter(([key]) => key !== "offset"), ["offset", String(offset)]])}`;
@@ -125,7 +126,7 @@ export const makeSubscriptionsTab = Effect.fn("SubscriptionsTab.make")(function*
         if (filters.state === "failing" && sub.dead === 0) return false;
         return true;
       });
-      const rows = matching.slice(offset, offset + LIST_PAGE).map((sub) => rowOf(list, sub));
+      const rows = yield* Effect.forEach(matching.slice(offset, offset + LIST_PAGE),(sub)=>rowOf(list,sub));
       const destinations = [...new Set([...targets.map((target) => target.name), ...subs.map((sub) => sub.target)])].sort();
       return {
         body: subscriptionsBody(csrf, {
@@ -180,7 +181,7 @@ export const makeSubscriptionsTab = Effect.fn("SubscriptionsTab.make")(function*
       );
       return {
         body: eventsBody(csrf, {
-          row: rowOf(list, sub),
+          row: yield* rowOf(list, sub),
           events,
           newer: offset === 0 ? undefined : eventsPage(sub.id, Math.max(0, offset - EVENTS_PAGE)),
           older: history.length > EVENTS_PAGE ? eventsPage(sub.id, offset + EVENTS_PAGE) : undefined,
@@ -224,7 +225,8 @@ export const makeSubscriptionsTab = Effect.fn("SubscriptionsTab.make")(function*
   const destinationOf = Effect.fnUntraced(function* (sub: Subscription) {
     const account = accountOf(yield* accounts.list, sub);
     if (account === undefined) return yield* fail(`The account of ${sub.id} was removed or its token replaced.`);
-    const target = targetFor(targets, account, sub.target);
+    if (!(yield* store.authorized(sub))) return yield* fail("The original webhook grant is no longer active.");
+    const target = resolveTarget(sub,account,targets,sealing.dataKey);
     if (target === undefined) return yield* fail(`The destination “${sub.target}” is not configured for “${account.name}”.`);
     return { account, target };
   });

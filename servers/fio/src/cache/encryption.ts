@@ -55,7 +55,7 @@ export type SealedTransactionColumn = (typeof SEALED_TRANSACTION_COLUMNS)[number
 /** The sealed columns of `accounts`. */
 export const SEALED_ACCOUNT_COLUMNS = ["iban"] as const;
 
-export type CacheTable = "transactions" | "accounts" | "webhook_deliveries";
+export type CacheTable = "transactions" | "accounts" | "webhook_deliveries" | "webhook_endpoints";
 
 /**
  * `fio-mcp:cache:v1:<table>:<column>:<account_key>:<movement_id>`. An

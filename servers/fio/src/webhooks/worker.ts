@@ -4,15 +4,13 @@ import { pragueDateOf } from "../cache/dates.js";
 import { type CacheSealing, openValue, sealValue } from "../cache/encryption.js";
 import type { CommitContext, CommitInput } from "../cache/store.js";
 import type { Transaction } from "../statement.js";
+import { resolveTarget, targetFor } from "./destinations.js";
 import { matches, payload, statementBalances, testPayload } from "./model.js";
 import type { Subscription, WebhookStore } from "./store.js";
 import type { Target } from "./targets.js";
 
 export const belongsTo = (sub: Subscription, account: Account) =>
   sub.accountId === account.id && sub.fingerprint === account.tokenFingerprint;
-
-export const targetFor = (targets: readonly Target[], account: Account, name: string) =>
-  targets.find((target) => target.name === name && target.accounts.includes(account.name));
 
 export function openBody(subId: string, id: number, body: string, sealing: CacheSealing) {
   return body.startsWith("v1.")
@@ -28,6 +26,7 @@ export const sendTest = Effect.fn("Webhooks.test")(function* (
 ) {
   if (!belongsTo(sub, account) || !targetFor([target], account, sub.target)) return false;
   if (!(yield* store.list()).some((s) => s.id === sub.id && s.revision === sub.revision)) return false;
+  if (!(yield* store.authorized(sub))) return false;
   return yield* target.send(testPayload(sub.id, account.name));
 });
 
@@ -45,7 +44,7 @@ export function makeWorker(store: WebhookStore, targets: readonly Target[], acco
     const now = yield* Clock.currentTimeMillis;
     for (const sub of subs) {
       const account = current.find((a) => belongsTo(sub, a));
-      if (!account) continue;
+      if (!account || !(yield* store.authorized(sub))) continue;
       const start = pragueDateOf(sub.createdAt);
       // A token may only become bound after another token cached the movement.
       // Consider those arrivals when this token confirms them, without replaying older cache rows.
@@ -76,31 +75,42 @@ export function makeWorker(store: WebhookStore, targets: readonly Target[], acco
     }
   });
 
-  // Independent dispatchers prevent a slow destination blocking the others. Resolve each destination again just
-  // before POST so queued work cannot outlive a removed account or paused rule.
+  // One serial queue per destination. Limit concurrent work across client endpoints.
+  const deliver = Effect.fnUntraced(function* (ids: readonly string[], destination?: Target) {
+    for (const item of yield* store.due(yield* Clock.currentTimeMillis, 32, ids)) {
+      const sub = (yield* store.list()).find((s) => s.id === item.subscriptionId && s.enabled);
+      if (!sub || !(yield* store.authorized(sub))) continue;
+      if (destination ? sub.sealed !== null || sub.target !== destination.name : sub.sealed === null) continue;
+      const account = (yield* accounts.list).find((a) => belongsTo(sub, a));
+      const target = account && resolveTarget(sub, account, targets, sealing.dataKey);
+      if (!target) continue;
+      const body = openBody(sub.id, item.id, item.body, sealing);
+      const result = body ? yield* target.sendDetailed(body) : { ok: false, status: null, error: "payload_unavailable" };
+      yield* store.finish(item, result, yield* Clock.currentTimeMillis);
+    }
+  });
   const dispatchers = targets.map(
     Effect.fnUntraced(function* (destination: Target) {
       const current = yield* accounts.list;
-      const active = (yield* store.list())
+      const candidates = (yield* store.list())
         .filter(
           (sub) =>
+            sub.pending > 0 && sub.sealed === null &&
             sub.target === destination.name &&
             sub.enabled &&
             current.some((account) => belongsTo(sub, account) && targetFor(targets, account, sub.target)),
-        )
-        .map((sub) => sub.id);
-      for (const item of yield* store.due(yield* Clock.currentTimeMillis, 32, active)) {
-        const sub = (yield* store.list()).find((s) => s.id === item.subscriptionId && s.enabled);
-        if (!sub) continue;
-        const account = (yield* accounts.list).find((a) => belongsTo(sub, a));
-        const target = account && targetFor(targets, account, sub.target);
-        if (target !== destination) continue;
-        const body = openBody(sub.id, item.id, item.body, sealing);
-        const result = body ? yield* target.sendDetailed(body) : { ok: false, status: null, error: "payload_unavailable" };
-        yield* store.finish(item, result, yield* Clock.currentTimeMillis);
-      }
+        );
+      const active = yield* Effect.filter(candidates, store.authorized);
+      yield* deliver(active.map((sub) => sub.id), destination);
     }),
   );
+  if (sealing.dataKey)
+    dispatchers.push(
+      Effect.gen(function* () {
+        const active = (yield* store.list()).filter((sub) => sub.pending > 0 && sub.sealed !== null && sub.enabled);
+        yield* Effect.forEach(active, (sub) => deliver([sub.id]), { concurrency: 8, discard: true });
+      }),
+    );
   return { onCommit, dispatchers };
 }
 

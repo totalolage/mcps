@@ -100,7 +100,7 @@ Names are trimmed and must be 1–64 Unicode code points with no control, format
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `FIO_MCP_WEBHOOK_TARGETS` | unset | Operator-approved HTTPS destinations, allowed account names and bearer secret references. See [Transaction webhooks](docs/transaction-webhooks.md). |
+| `FIO_MCP_WEBHOOK_TARGETS` | unset | Optional named HTTPS destinations with account restrictions and secret references. Clients can supply their own destinations without this setting. See [Transaction webhooks](docs/transaction-webhooks.md). |
 | `FIO_MCP_MARKER_TOOLS` | `enabled` | `disabled` removes `get_new_transactions` and `set_download_marker`, the two tools that move the token's server-side download marker. Over HTTP they are no longer listed and a call answers "You don't have permissions to do that."; over stdio they are not registered at all. Any other value stops the start. |
 
 Disable them unless an agent needs `/last`. The marker is shared with every other program that uses the token, and the cache never needs it.
@@ -258,9 +258,9 @@ The server polls Fio's read-only `/periods` endpoint for today and the previous 
 
 ## Transaction webhooks
 
-For delivery while no MCP client is connected, configure [transaction webhooks](docs/transaction-webhooks.md). Existing cache writes queue matching movements in SQLite. Notification timing follows the existing sync schedule. Enable the cache and keep the server running for automatic delivery and retries. The tools are available only when the operator configures a target.
+For delivery while no MCP client is connected, configure [transaction webhooks](docs/transaction-webhooks.md). Existing cache writes queue matching movements in SQLite. Notification timing follows the existing sync schedule. Enable the cache and keep the server running for automatic delivery and retries. With OAuth, grant the client `fio:webhooks` and access to the account. It can then register a public HTTPS endpoint with a Standard Webhooks signing key and optional bearer token at runtime. No per-destination configuration or restart is required.
 
-Use `list_transaction_subscriptions` to discover target names and check delivery status. Use `create_transaction_subscription`, `update_transaction_subscription`, `test_transaction_subscription` and `delete_transaction_subscription` to manage the account’s subscriptions. Receivers must deduplicate by `deliveryId` and ignore `test: true` for real actions.
+Use `list_transaction_subscriptions` to check delivery status and discover any named targets. Use `create_transaction_subscription`, `update_transaction_subscription`, `test_transaction_subscription` and `delete_transaction_subscription` to manage the account’s subscriptions. Receivers must deduplicate by `deliveryId` and ignore `test: true` for real actions.
 
 ## Payment safety
 
@@ -437,7 +437,7 @@ HTTP mode is protected by OAuth, with fio-mcp as its own authorization server (M
 
 Add `https://<host>/mcp` (for example `https://fio.home.arpa/mcp`) as a remote MCP server in your client. The client opens the sign-in page; enter the admin password, then choose on the consent page, which shows the client's name and redirect URI:
 
-- **Scopes.** `fio:read` covers every reading tool, the cache tools, sync, and the download marker. `fio:payments` additionally allows `preview_payment_orders` and `submit_payment_orders`. Its box starts unticked, so payments are granted only when you tick it.
+- **Scopes.** `fio:read` covers every reading tool, the cache tools, sync, and the download marker. `fio:payments` additionally allows `preview_payment_orders` and `submit_payment_orders`. The separate `fio:webhooks` scope allows a client to forward full transactions to public HTTPS receivers it chooses. Both optional boxes start unticked. Revoking the grant stops its webhook deliveries.
 - **Accounts** the client may use.
 
 Check the redirect URI before you approve: the client's name is whatever the client registered, and only the redirect URI shows where the authorization goes.

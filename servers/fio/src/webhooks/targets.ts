@@ -1,8 +1,9 @@
 import { ConfigError, failConfig, optionalVar } from "@mcps/core/config/env.js";
-import { ConfigProvider, Effect, FileSystem, Option, Predicate, Redacted, Schema } from "effect";
+import { Clock, ConfigProvider, Effect, FileSystem, Option, Predicate, Redacted, Schema } from "effect";
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import { Accounts } from "../accounts.js";
 import { accountNameKey, FIELD_RULES, validAccountName } from "../config.js";
+import { signatureHeaders, WEBHOOK_TIMEOUT_MS } from "./endpoint.js";
 
 /**
  * Operator-configured HTTPS webhook targets and fail-closed delivery transport.
@@ -13,7 +14,7 @@ import { accountNameKey, FIELD_RULES, validAccountName } from "../config.js";
  */
 
 export const WEBHOOK_TARGETS_VAR = "FIO_MCP_WEBHOOK_TARGETS";
-export const WEBHOOK_TIMEOUT_MS = 10_000;
+export { WEBHOOK_TIMEOUT_MS };
 
 /** Coarse, stable delivery failure reasons. Never carries raw errors, URLs, response data or secrets. */
 export type DeliveryErrorReason =
@@ -44,20 +45,20 @@ export interface Target {
   readonly send: (body: string) => Effect.Effect<boolean>;
 }
 
-type SecretRef =
-  | { readonly kind: "env"; readonly name: string }
-  | { readonly kind: "file"; readonly path: string };
+type SecretRef = { readonly kind: "env"; readonly name: string } | { readonly kind: "file"; readonly path: string };
 
 interface ParsedTarget {
   readonly name: string;
   readonly url: string;
   readonly secretRef: SecretRef;
+  readonly signingSecretRef: SecretRef;
   readonly accounts: readonly string[];
 }
 
 const TARGET_FIELD_RULES = {
-  name: FIELD_RULES.name,
+  name: `${FIELD_RULES.name} The https:// prefix is reserved for client destinations.`,
   url: "must be an exact https URL without credentials or fragment",
+  signingSecretRef: "must reference a separate Standard Webhooks signing key",
   secretRef: "must be 'env:NAME' or 'file:/absolute/path'",
   accounts: "must be a non-empty array of configured account names",
 } as const;
@@ -142,7 +143,10 @@ const parseTarget = Effect.fn("webhooks.parseTarget")(function* (
   }
 
   const rawName = raw.name;
-  const name = Predicate.isString(rawName) && validAccountName(rawName) ? rawName.trim() : undefined;
+  const name =
+    Predicate.isString(rawName) && validAccountName(rawName) && !rawName.trim().startsWith("https://")
+      ? rawName.trim()
+      : undefined;
   if (name === undefined) problems.push(`${label("name")} ${TARGET_FIELD_RULES.name}`);
 
   const rawUrl = raw.url;
@@ -152,6 +156,10 @@ const parseTarget = Effect.fn("webhooks.parseTarget")(function* (
   const rawSecretRef = raw.secretRef;
   const secretRef = Predicate.isString(rawSecretRef) ? parseSecretRef(rawSecretRef) : undefined;
   if (secretRef === undefined) problems.push(`${label("secretRef")} ${TARGET_FIELD_RULES.secretRef}`);
+
+  const signingSecretRef = Predicate.isString(raw.signingSecretRef) ? parseSecretRef(raw.signingSecretRef) : undefined;
+  if (!signingSecretRef || raw.signingSecretRef === rawSecretRef)
+    problems.push(`${label("signingSecretRef")} ${TARGET_FIELD_RULES.signingSecretRef}`);
 
   const rawAccounts = raw.accounts;
   const accounts: Array<string> = [];
@@ -176,11 +184,17 @@ const parseTarget = Effect.fn("webhooks.parseTarget")(function* (
     }
   }
 
-  if (problems.length > 0 || name === undefined || url === undefined || secretRef === undefined) {
+  if (
+    problems.length > 0 ||
+    name === undefined ||
+    url === undefined ||
+    secretRef === undefined ||
+    signingSecretRef === undefined
+  ) {
     return yield* failConfig(`Invalid webhook target configuration: ${problems.join("; ")}`);
   }
 
-  return { name, url, secretRef, accounts } satisfies ParsedTarget;
+  return { name, url, secretRef, signingSecretRef, accounts } satisfies ParsedTarget;
 });
 
 /** Extracts a header-safe `deliveryId` from a JSON object payload. */
@@ -250,7 +264,12 @@ const makeTarget = (
   const deliver = Effect.fnUntraced(function* (body: string) {
     const deliveryId = yield* parseDeliveryId(body);
     const secret = yield* resolveSecret(secretRef, configProvider, fs);
+    const key = Redacted.value(yield* resolveSecret(parsed.signingSecretRef, configProvider, fs));
+    const timestamp = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+    const signature = signatureHeaders(key, deliveryId, body, timestamp);
+    if (!signature || key === Redacted.value(secret)) return yield* new DeliveryFailure({ reason: "secret_unavailable" });
     const request = HttpClientRequest.post(url).pipe(
+      HttpClientRequest.setHeaders(signature),
       HttpClientRequest.setHeader("authorization", `Bearer ${Redacted.value(secret)}`),
       HttpClientRequest.setHeader("idempotency-key", deliveryId),
       HttpClientRequest.bodyText(body, "application/json"),
@@ -335,7 +354,9 @@ export const loadTargets: Effect.Effect<
   });
 
   if (!Array.isArray(parsed)) {
-    return yield* failConfig(`${WEBHOOK_TARGETS_VAR} must be a JSON array of {name, url, secretRef, accounts}`);
+    return yield* failConfig(
+      `${WEBHOOK_TARGETS_VAR} must be a JSON array of {name, url, secretRef, signingSecretRef, accounts}`,
+    );
   }
   if (parsed.length === 0) return [];
 

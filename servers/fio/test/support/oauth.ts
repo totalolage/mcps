@@ -32,9 +32,12 @@ import { type Migrations, SERVER_MIGRATIONS } from "../../src/cache/db.js";
 import { type AppConfigShape, accountSeedOf, type HttpAuthConfig, type HttpTransportConfig } from "../../src/config.js";
 import type { FioApiShape } from "../../src/fio-api.js";
 import { parsePasswordHash } from "../../src/identity.js";
+import { WebhookToolsLive } from "../../src/mcp/webhook-tools.js";
 import { PaymentControls, type PaymentControlsShape } from "../../src/payment-controls.js";
 import { PaymentLedger } from "../../src/payment-ledger.js";
 import { fioOAuth } from "../../src/transport/auth.js";
+import { Webhooks } from "../../src/webhooks/service.js";
+import { makeWebhookStore } from "../../src/webhooks/store.js";
 import { testDatabase } from "./database.js";
 import { testConfig, testServices } from "./transport.js";
 
@@ -118,6 +121,7 @@ const wrapAdminPassword = <E, R>(
 
 export async function startOAuth(
   options: {
+    includeWebhooks?: boolean;
     throttle?: ThrottlePolicy;
     trustedProxies?: ReadonlyArray<string>;
     /** FIO_MCP_ADMIN_ALLOWED_CIDRS entries. */
@@ -160,7 +164,8 @@ export async function startOAuth(
     trustedProxies,
     adminAllowedNetworks: allowedNetworks,
   };
-  const config = testConfig(transport);
+  const base = testConfig(transport);
+  const config = options.includeWebhooks ? {...base,cache:{...base.cache,dataKey:DATA_KEY}} : base;
   const scope = await Effect.runPromise(Scope.make());
   const db: Context.Context<SqlClient.SqlClient> = await Effect.runPromise(
     Layer.buildWithScope(testDatabase(options.dbPath ?? ":memory:", options.migrations ?? SERVER_MIGRATIONS), scope),
@@ -211,8 +216,13 @@ export async function startOAuth(
       ),
     { global: true },
   );
+  const webhookTools = options.includeWebhooks ? WebhookToolsLive.pipe(
+    Layer.provide(Layer.effect(Webhooks,Effect.map(makeWebhookStore(), store=>({
+      store,dataKey:DATA_KEY,targets:[],onCommit:()=>Effect.void
+    })))),
+  ) : Layer.empty;
   const app = httpRouterApp(
-    Layer.mergeAll(ToolsLive, withClock, AccountChangesLive, captureAccounts, captureControls),
+    Layer.mergeAll(ToolsLive, webhookTools, withClock, AccountChangesLive, captureAccounts, captureControls),
     oauth,
     SERVER_INFO,
     transport,
@@ -316,6 +326,8 @@ export const csrfOf = async (response: Response) => {
 export interface Consent {
   readonly accounts?: ReadonlyArray<string>;
   readonly payments?: boolean;
+  /** Tick the fio:webhooks box (and ask for the scope). */
+  readonly webhooks?: boolean;
   readonly decision?: "approve" | "deny";
   /** The authentication code for /login, when the harness has a TOTP secret. */
   readonly totp?: string;
@@ -336,7 +348,7 @@ export async function authorizeInBrowser(harness: OAuthHarness, authorizationUrl
     ...consentForm,
     decision: consent.decision ?? "approve",
     account: consent.accounts ?? ["main", "savings"],
-    scope: consent.payments === true ? ["fio:payments"] : [],
+    scope: [...(consent.payments === true ? ["fio:payments"] : []), ...(consent.webhooks === true ? ["fio:webhooks"] : [])],
   });
   if (done.status !== 303) throw new Error(`consent answered ${done.status}: ${await done.text()}`);
   return new URL(done.headers.get("location") ?? "");
@@ -432,7 +444,7 @@ export async function codeFor(harness: OAuthHarness, consent: Consent = {}, redi
       code_challenge_method: "S256",
       resource: RESOURCE,
       state: "xyz",
-      scope: consent.payments === true ? "fio:read fio:payments" : "fio:read",
+      scope: ["fio:read", ...(consent.payments === true ? ["fio:payments"] : []), ...(consent.webhooks === true ? ["fio:webhooks"] : [])].join(" "),
     }),
     consent,
   );

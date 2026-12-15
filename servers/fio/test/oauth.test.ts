@@ -197,7 +197,7 @@ describe("metadata and the /mcp challenge", () => {
       const body = await readJson(response);
       expect(body.resource).toBe(RESOURCE);
       expect(body.authorization_servers).toEqual([PUBLIC_URL]);
-      expect(body.scopes_supported).toEqual(["fio:read", "fio:payments"]);
+      expect(body.scopes_supported).toEqual(["fio:read", "fio:payments", "fio:webhooks"]);
     }
     const response = await harness.fetch(`${PUBLIC_URL}/.well-known/oauth-authorization-server`);
     const body = await readJson(response);
@@ -801,7 +801,7 @@ describe("login and consent pages", () => {
   });
 
   /** A signed-in consent page for a new client asking for `scope`. */
-  const consentFor = async (scope: string) => {
+  const consentFor = async (scope: string | undefined) => {
     const { body } = await register(harness, [LOOPBACK_REDIRECT]);
     const clientId = String(body.client_id);
     const { verifier, challenge } = pkcePair();
@@ -887,6 +887,56 @@ describe("login and consent pages", () => {
     });
     expect(await grantedScope(paymentFlow, approved)).toBe("fio:read fio:payments");
     expect((await grantOf(paymentFlow.clientId))?.settings).toBeUndefined();
+  });
+
+  /** The webhooks checkbox tag. */
+  const webhooksBox = (html: string) => /<input[^>]*value="fio:webhooks"[^>]*>/.exec(html)?.[0] ?? "";
+
+  it("never pre-ticks webhooks and explains them when the client asks for them", async () => {
+    const flow = await consentFor("fio:read fio:webhooks");
+    expect(webhooksBox(flow.html)).not.toBe("");
+    expect(webhooksBox(flow.html)).not.toContain("checked");
+    expect(webhooksBox(flow.html)).not.toContain("disabled");
+    expect(flow.html).toContain("keep sending matching transactions to a webhook target");
+    expect(flow.html).not.toContain("create real batches at FIO");
+    const plain = await consentFor("fio:read");
+    expect(plain.html).not.toContain("keep sending matching transactions");
+    expect(webhooksBox(plain.html)).not.toContain("checked");
+  });
+
+  it("grants fio:webhooks only when its box is ticked, independently of payments", async () => {
+    const flow = await consentFor("fio:read fio:webhooks");
+    expect(await grantedScope(flow, await approve(flow, flow.html, {}))).toBe("fio:read");
+
+    const webhooks = await consentFor("fio:read fio:webhooks");
+    expect(await grantedScope(webhooks, await approve(webhooks, webhooks.html, { scope: "fio:webhooks" }))).toBe(
+      "fio:read fio:webhooks",
+    );
+    expect((await grantOf(webhooks.clientId))?.scopes).toEqual(["fio:read", "fio:webhooks"]);
+
+    const both = await consentFor("fio:read fio:payments fio:webhooks");
+    expect(both.html).toContain("create real batches at FIO");
+    expect(both.html).toContain("keep sending matching transactions");
+    expect(
+      await grantedScope(both, await approve(both, both.html, { scope: ["fio:payments", "fio:webhooks"] })),
+    ).toBe("fio:read fio:payments fio:webhooks");
+  });
+
+  it("grants only fio:read to a request that names no scope", async () => {
+    const flow = await consentFor(undefined);
+    expect(webhooksBox(flow.html)).not.toContain("checked");
+    expect(await grantedScope(flow, await approve(flow, flow.html, {}))).toBe("fio:read");
+  });
+
+  it("keeps the owner's own webhooks choice on a re-render after a conflict", async () => {
+    const flow = await consentFor("fio:read fio:webhooks");
+    const ticked = await approve(flow, flow.html.replace(/name="form" value="[^"]+"/, 'name="form" value="stale"'), {
+      scope: "fio:webhooks",
+    });
+    expect(ticked.status).toBe(409);
+    const html = await ticked.text();
+    expect(webhooksBox(html)).toContain("checked");
+    expect(paymentsBox(html)).not.toContain("checked");
   });
 
   it("keeps the owner's own payments choice on a re-render after a conflict", async () => {

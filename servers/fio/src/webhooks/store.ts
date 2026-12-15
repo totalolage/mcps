@@ -3,6 +3,7 @@ import { Clock, Effect } from "effect";
 import { SqlClient } from "effect/sql";
 import type { Account } from "../accounts.js";
 import { pragueDateOf } from "../cache/dates.js";
+import { makeGrantCheck } from "./grants.js";
 import type { Filter } from "./model.js";
 
 /** Failed attempts after which a delivery is dead. */
@@ -15,7 +16,14 @@ const CHUNK = 200;
 /** Delay before the next attempt after `attempts` failures (1-based): 30 s doubling, at most an hour. */
 export const backoff = (attempts: number): number => Math.min(MAX_DELAY_MS, BASE_DELAY_MS * 2 ** Math.max(0, attempts - 1));
 
+export interface Destination {
+  readonly name: string;
+  readonly sealed: string | null;
+}
+
 export interface Subscription {
+  readonly owner: string;
+  readonly sealed: string | null;
   readonly id: string;
   /** Account.id at creation. */
   readonly accountId: string;
@@ -67,6 +75,8 @@ export interface Movement {
 }
 
 interface SubscriptionRow {
+  readonly owner: string;
+  readonly sealed: string | null;
   readonly id: string;
   readonly account_id: string;
   readonly fingerprint: string;
@@ -80,6 +90,8 @@ interface SubscriptionRow {
 }
 
 const toSubscription = (row: SubscriptionRow): Subscription => ({
+  owner: row.owner,
+  sealed: row.sealed,
   id: row.id,
   accountId: row.account_id,
   fingerprint: row.fingerprint,
@@ -167,6 +179,16 @@ export const WEBHOOK_MIGRATIONS = {
     yield* sql`INSERT INTO fio_webhook_pauses (subscription_id, revision, paused_at)
       SELECT id, revision, created_at FROM fio_webhook_subscriptions WHERE enabled = 0`;
   }),
+  "0016_webhook_endpoints": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`ALTER TABLE fio_webhook_subscriptions ADD COLUMN owner TEXT NOT NULL DEFAULT 'local'`;
+    yield* sql`ALTER TABLE fio_webhook_subscriptions ADD COLUMN sealed TEXT`;
+    // Earlier preview subscriptions have no attributable grant. Require explicit admin resumption.
+    yield* sql`UPDATE fio_webhook_subscriptions SET enabled = 0, revision = revision + 1 WHERE enabled = 1`;
+    yield* sql`INSERT INTO fio_webhook_pauses (subscription_id, revision, paused_at)
+      SELECT id, revision, created_at FROM fio_webhook_subscriptions s WHERE NOT EXISTS
+      (SELECT 1 FROM fio_webhook_pauses p WHERE p.subscription_id=s.id AND resumed_at IS NULL)`;
+  }),
 };
 
 /**
@@ -180,9 +202,12 @@ export const WEBHOOK_MIGRATIONS = {
  */
 export const makeWebhookStore = Effect.fn("WebhookStore.make")(function* () {
   const sql = yield* SqlClient.SqlClient;
+  const checkGrant = yield* makeGrantCheck();
+  const authorized = (sub: Subscription) =>
+    sub.owner === "local" ? Effect.succeed(true) : checkGrant(sub.owner, sub.fingerprint);
   const list = Effect.fn("WebhookStore.list")(function* () {
     const rows = yield* sql<SubscriptionRow>`
-      SELECT s.id, s.account_id, s.fingerprint, s.target, s.filter_json, s.enabled, s.revision,
+      SELECT s.id, s.owner, s.sealed, s.account_id, s.fingerprint, s.target, s.filter_json, s.enabled, s.revision,
              s.created_at,
              (SELECT COUNT(*) FROM fio_webhook_events e WHERE e.subscription_id = s.id AND e.state = 'pending') AS pending,
              (SELECT COUNT(*) FROM fio_webhook_events e WHERE e.subscription_id = s.id AND e.state = 'dead') AS dead
@@ -207,12 +232,16 @@ export const makeWebhookStore = Effect.fn("WebhookStore.make")(function* () {
     filter: Filter,
     enabled: boolean,
     now: number,
+    owner = "local",
+    sealed: string | null = null,
   ) {
     const id = `whk_${randomBytes(12).toString("hex")}`;
     yield* sql.withTransaction(
       Effect.gen(function* () {
         yield* sql`INSERT INTO fio_webhook_subscriptions ${sql.insert({
           id,
+          owner,
+          sealed,
           account_id: account.id,
           fingerprint: account.tokenFingerprint,
           target,
@@ -228,6 +257,8 @@ export const makeWebhookStore = Effect.fn("WebhookStore.make")(function* () {
     );
     return {
       id,
+      owner,
+      sealed,
       accountId: account.id,
       fingerprint: account.tokenFingerprint,
       target,
@@ -250,12 +281,13 @@ export const makeWebhookStore = Effect.fn("WebhookStore.make")(function* () {
     target: string,
     filter: Filter,
     enabled: boolean,
+    sealed: string | null = sub.sealed,
   ) {
     return yield* sql.withTransaction(
       Effect.gen(function* () {
         const rows = yield* sql<{ id: string }>`
       UPDATE fio_webhook_subscriptions
-      SET target = ${target}, filter_json = ${JSON.stringify(filter)}, enabled = ${enabled ? 1 : 0},
+      SET target = ${target}, sealed = ${sealed}, filter_json = ${JSON.stringify(filter)}, enabled = ${enabled ? 1 : 0},
           revision = revision + 1
       WHERE id = ${sub.id} AND revision = ${sub.revision}
         AND (target = ${target} OR NOT EXISTS (
@@ -433,7 +465,7 @@ export const makeWebhookStore = Effect.fn("WebhookStore.make")(function* () {
     WHERE subscription_id = ${sub.id} AND resumed_at IS NOT NULL
   `;
 
-  return { pauses, seenIds, list, create, update, remove, ingest, due, finish, history, redeliver };
+  return { authorized, pauses, seenIds, list, create, update, remove, ingest, due, finish, history, redeliver };
 });
 
 export type WebhookStore = Effect.Success<ReturnType<typeof makeWebhookStore>>;

@@ -94,7 +94,13 @@ describe("transaction subscriptions", () => {
     Effect.gen(function* () {
       const env = {
         FIO_MCP_WEBHOOK_TARGETS: JSON.stringify([
-          { name: "routine", url: "https://example.org/hook", accounts: ["Business"], secretRef: "env:TEST_ROUTINE_KEY" },
+          {
+            name: "routine",
+            url: "https://example.org/hook",
+            accounts: ["Business"],
+            signingSecretRef: "env:TEST_SIGNING",
+            secretRef: "env:TEST_ROUTINE_KEY",
+          },
         ]),
         TEST_ROUTINE_KEY: "fake-key",
       };
@@ -226,8 +232,12 @@ describe("transaction subscriptions", () => {
       yield* store.update((yield* store.list())[0]!, sub.target, {}, true);
       yield* commit(...rows, tx(6, TODAY, 25));
       yield* deliver;
-      const ids = (name: string) => sent.map((body) => JSON.parse(body))
-        .filter((event) => event.account === name).map((event) => event.transaction.id).sort();
+      const ids = (name: string) =>
+        sent
+          .map((body) => JSON.parse(body))
+          .filter((event) => event.account === name)
+          .map((event) => event.transaction.id)
+          .sort();
       assert.deepStrictEqual(ids("Business"), [2, 4, 6]);
       assert.deepStrictEqual(ids("Business pay"), [2, 3, 4, 5, 6]);
     }).pipe(Effect.provide(memoryDatabase(SERVER_MIGRATIONS))),
