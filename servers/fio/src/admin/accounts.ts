@@ -1,7 +1,7 @@
 import { stripMarks } from "@mcps/core/mcp/untrusted.js";
-import { Effect, Redacted, Schema, Semaphore } from "effect";
+import { Clock, Effect, Option, Redacted, Schema, Semaphore } from "effect";
 import { SqlClient } from "effect/sql";
-import { AccountNotFound, AccountStoreError, makeAccountStore, type NewAccount } from "../account-store.js";
+import { AccountNotFound, type AccountRecord, AccountStoreError, makeAccountStore, type NewAccount } from "../account-store.js";
 import { type Account, Accounts } from "../accounts.js";
 import { makeCachedData, Transactions } from "../cache/service.js";
 import { ACCOUNT_NUMBER, CURRENCY, FIELD_RULES, TOKEN, validAccountName } from "../config.js";
@@ -87,8 +87,21 @@ export const makeAccountAdmin = Effect.fn("AccountAdmin.make")(function* (key: R
   const cacheStore = yield* makeCachedData();
   const lock = yield* Semaphore.make(1);
 
-  /** Accounts as stored, with created and token-replaced times. */
-  const records = store.load;
+  // Fio measures from issuance. We only know when the operator saved the token.
+  // A test proves read access without creating a statement binding.
+  const activationMs = 5 * 60_000;
+  const tested = new Map<string, string>();
+  const records = Effect.gen(function* () {
+    const rows = yield* store.load;
+    const now = yield* Clock.currentTimeMillis;
+    return yield* Effect.forEach(rows, Effect.fnUntraced(function* (row: AccountRecord) {
+      const { id, tokenFingerprint } = row.account;
+      const remaining = Math.min(activationMs, row.tokenUpdatedAt + activationMs - now);
+      if (remaining <= 0 || tested.get(id) === tokenFingerprint) return { ...row, activationSeconds: 0 };
+      const binding = yield* cacheStore.binding(tokenFingerprint).pipe(Effect.orElseSucceed(() => Option.none()));
+      return { ...row, activationSeconds: Option.isSome(binding) ? 0 : Math.ceil(remaining / 1000) };
+    }));
+  });
 
   /**
    * Publishes the stored accounts. First, tokens no account uses any more are
@@ -221,6 +234,7 @@ export const makeAccountAdmin = Effect.fn("AccountAdmin.make")(function* (key: R
     const body = yield* fio.lastStatement(account).pipe(
       Effect.mapError((error: FioRequestError) => new TokenTestFailed({ reason: stripMarks(error.message) })),
     );
+    tested.set(accountId, account.tokenFingerprint);
     const latest = parseLastStatement(body);
     return {
       name: account.name,

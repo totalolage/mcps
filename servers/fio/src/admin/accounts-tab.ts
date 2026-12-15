@@ -21,7 +21,22 @@ interface AccountRow {
   readonly currency: string | undefined;
   readonly createdAt: number;
   readonly tokenUpdatedAt: number;
+  readonly activationSeconds: number;
 }
+
+// A discrete SVG animation keeps the admin CSP script-free and never reloads
+// an in-progress form. Each second moves the next line into the viewport.
+const activationHint = (seconds: number) => {
+  if (seconds <= 0) return "";
+  const time = (n: number) => `${Math.floor(n / 60)}:${String(n % 60).padStart(2, "0")}`;
+  const frames = Array.from({ length: seconds + 1 }, (_, i) => i);
+  return `<div class="muted">Activation estimate<br>
+<svg width="4em" height="1.25em" viewBox="0 0 64 20" overflow="hidden" role="timer" aria-label="${time(seconds)} remaining at page load">
+<text fill="#814600" font-family="monospace" font-size="16" font-weight="bold">
+${frames.map((i) => `<tspan x="0" y="${15 + 20 * i}">${time(seconds - i)}</tspan>`).join("")}
+<animateTransform attributeName="transform" type="translate" calcMode="discrete" dur="${seconds + 1}s" values="${frames.map((i) => `0 ${-20 * i}`).join(";")}" fill="freeze"/>
+</text></svg></div>`;
+};
 
 const accountRow = (csrf: string, row: AccountRow) => `<tr>
 <td><strong>${escapeHtml(row.name)}</strong></td>
@@ -29,6 +44,7 @@ const accountRow = (csrf: string, row: AccountRow) => `<tr>
 <td>${escapeHtml(row.accountNumber ?? "learned from statements")}${row.currency === undefined ? "" : ` (${escapeHtml(row.currency)})`}</td>
 <td>${formatTime(row.createdAt)}<br><span class="muted">token set ${formatTime(row.tokenUpdatedAt)}</span></td>
 <td>
+${activationHint(row.activationSeconds)}
 <form method="post" action="/admin/accounts/test">${csrfField(csrf)}${hidden("id", row.id)}<button type="submit">Test token</button></form>
 <details><summary>Rename</summary><form method="post" action="/admin/accounts/rename">${csrfField(csrf)}${hidden("id", row.id)}
 <label>New name <input type="text" name="name" value="${escapeHtml(row.name)}" maxlength="256" required></label>
@@ -47,6 +63,7 @@ const accountRow = (csrf: string, row: AccountRow) => `<tr>
 const accountsBody = (csrf: string, accounts: ReadonlyArray<AccountRow>) =>
   `<h1>FIO accounts</h1>
 <p class="muted">Tokens are stored encrypted and never shown; only their last four characters are. Renaming keeps every client's access; replacing a token removes the account from existing client authorizations.</p>
+${accounts.some((row) => row.activationSeconds > 0) ? '<p>Fio can return HTTP 500 for up to five minutes after issuing a token. The countdown starts when you save it here. You can test an older token right away.</p>' : ""}
 ${
   accounts.length === 0
     ? "<p>No accounts yet. Add one below.</p>"
@@ -103,6 +120,7 @@ export const makeAccountsTab = Effect.fn("AccountsTab.make")(function* (dataKey:
           currency: record.account.configuredCurrency,
           createdAt: record.createdAt,
           tokenUpdatedAt: record.tokenUpdatedAt,
+          activationSeconds: record.activationSeconds,
         })),
       ),
       Effect.map((rows) => ({ rows, error: undefined as Flash | undefined })),

@@ -555,6 +555,43 @@ describe("accounts at /admin", () => {
     expect(await movements()).toEqual([3301]);
   });
 
+  it("counts down from saving a token across reloads without blocking early tests", async () => {
+    using _clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+    const admin = await signedIn();
+    harness.clock.advance(300_000);
+    const initial = (await admin.page("/admin")).html;
+    expect(initial).not.toContain('role="timer"');
+    const main = idOf(initial, "main");
+    const added = await admin.act("/admin/accounts/add", { name: "third", token: THIRD_TOKEN });
+    expect(added.html).toContain('aria-label="5:00 remaining at page load"');
+    expect(added.html).toContain("HTTP 500");
+    expect(added.html).not.toContain("<script");
+    harness.clock.advance(61_000);
+    const rotated = await admin.act("/admin/accounts/rotate", { id: main, token: NEW_MAIN_TOKEN });
+    expect(rotated.html).toContain('aria-label="3:59 remaining at page load"');
+    expect(rotated.html).toContain('aria-label="5:00 remaining at page load"');
+    const tested = await admin.act("/admin/accounts/test", { id: main });
+    expect(tested.message).toContain("FIO accepted");
+    expect(tested.html).not.toContain('aria-label="5:00');
+    harness.clock.advance(238_999);
+    const last = (await admin.page("/admin")).html;
+    expect(last).toContain('aria-label="0:01 remaining at page load"');
+    expect(last).toContain('values="0 0;0 -20"');
+    harness.clock.advance(1);
+    expect((await admin.page("/admin")).html).not.toContain('role="timer"');
+  });
+
+  it("clears the estimate on a successful sync and shows it again for a different token", async () => {
+    const admin = await signedIn();
+    harness.clock.advance(300_000);
+    const main = idOf((await admin.page("/admin")).html, "main");
+    const rotate = (token: string) => admin.act("/admin/accounts/rotate", { id: main, token });
+    expect((await rotate(NEW_MAIN_TOKEN)).html).toContain('role="timer"');
+    await purging(admin).cache(NEW_MAIN_TOKEN, "main", 1101);
+    expect((await admin.page("/admin")).html).not.toContain('role="timer"');
+    expect((await rotate(THIRD_TOKEN)).html).toContain('role="timer"');
+  });
+
   it("tests a token with one read-only call through its rate limiter, which follows a replaced token", async () => {
     const admin = await signedIn();
     const page = await admin.page("/admin");
