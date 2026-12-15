@@ -49,14 +49,6 @@ const HEADER_TOKEN = /^[\x21-\x7e]+$/;
 
 const RawRecord = Schema.Record(Schema.String, Schema.Unknown);
 
-type DeliveryFailureReason =
-  | "invalid_payload"
-  | "secret_unavailable"
-  | "transport_error"
-  | "redirect_rejected"
-  | "http_status"
-  | "timeout";
-
 class DeliveryFailure extends Schema.TaggedError<DeliveryFailure>()("DeliveryFailure", {
   reason: Schema.Literals([
     "invalid_payload",
@@ -215,7 +207,7 @@ const resolveSecret = (
   );
 };
 
-const logDeliveryFailure = (targetName: string, reason: DeliveryFailureReason | "internal_error", status?: number) =>
+const logDeliveryFailure = (targetName: string, reason: DeliveryFailure["reason"] | "internal_error", status?: number) =>
   Effect.logDebug(
     status === undefined
       ? `webhook delivery failed: target=${targetName} reason=${reason}`

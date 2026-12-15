@@ -100,6 +100,7 @@ Names are trimmed and must be 1–64 Unicode code points with no control, format
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `FIO_MCP_WEBHOOK_POLL_SECONDS` | `120` | Seconds between webhook polling rounds. Minimum 60, and the worker always waits at least twice the configured rate-limit interval. |
 | `FIO_MCP_WEBHOOK_TARGETS` | unset | Operator-approved HTTPS destinations, allowed account names and bearer secret references. See [Transaction webhooks](docs/transaction-webhooks.md). |
 | `FIO_MCP_MARKER_TOOLS` | `enabled` | `disabled` removes `get_new_transactions` and `set_download_marker`, the two tools that move the token's server-side download marker. Over HTTP they are no longer listed and a call answers "You don't have permissions to do that."; over stdio they are not registered at all. Any other value stops the start. |
 
@@ -300,6 +301,8 @@ It deletes rows whose Prague date is before that day and prints how many. A cut-
 
 FIO allows **one request per token every 30 seconds**, for any operation, and answers HTTP 409 otherwise.
 
+Each active webhook token normally uses one background request every two minutes, leaving three of four 30-second slots for other work. Rules with different catch-up dates need separate requests. Cache sync, MCP payment events and other programs sharing the same token also consume slots. Increase `FIO_MCP_WEBHOOK_POLL_SECONDS` if interactive calls often have to wait. A call just after a poll can still exceed the interactive wait budget.
+
 - Each token has one dispatcher with two FIFO queues. Tool calls (interactive) go before cache sync requests (background), so a long backfill never sits ahead of your question. Request starts are at least `FIO_RATE_LIMIT_INTERVAL_MS` apart. Accounts that share a token share the dispatcher, and so do all MCP sessions of one server process.
 - Steady tool calls cannot starve sync. The next sync request in line takes the next slot once 2 tool calls have started ahead of it or it has waited two intervals (60 s by default), whichever comes first. Both count from its arrival or the previous sync request's start, whichever is later, so with the default interval it starts within about 90 s unless a 409 blocks the token. A tool call whose slot it takes gets the slot after, or fails fast if that is past its budget.
 - A tool call that would wait longer than `FIO_MAX_WAIT_MS` (default 25 s) for its slot fails immediately with `Rate limited: … Retry after N s.` This keeps calls below typical MCP client timeouts (about 60 s). Background sync requests wait as long as needed.
@@ -458,7 +461,7 @@ HTTP sessions list only what the grant allows; stdio lists everything. Without `
 | `/revoke` | Token revocation (RFC 7009) |
 | `/mcp` | MCP; `Authorization: Bearer <access token>`. Without a valid token: 401 with `WWW-Authenticate: Bearer resource_metadata="<public url>/.well-known/oauth-protected-resource/mcp", scope="fio:read"`, with no `error` when `Authorization` is missing or empty, `, error="invalid_request"` when it is not a Bearer token, and `, error="invalid_token"` for a token that is unknown, expired, revoked or issued for another resource |
 
-- **Clients** register without a secret. Redirect URIs must be https, or http on a loopback address (`127.0.0.1`, `[::1]`, `localhost`) on any port; they must match exactly except for the loopback port. Client ID metadata documents are not supported, because the server never fetches URLs. At most 100 clients and 20 registrations per hour; a client that never completes a sign-in is removed after an hour, and one without a live grant 24 hours after its last use.
+- **Clients** register without a secret. Redirect URIs must be https, or http on a loopback address (`127.0.0.1`, `[::1]`, `localhost`) on any port; they must match exactly except for the loopback port. Client ID metadata documents are not supported, because the server never fetches client metadata URLs. At most 100 clients and 20 registrations per hour; a client that never completes a sign-in is removed after an hour, and one without a live grant 24 hours after its last use.
 - **Tokens** are random and stored only as SHA-256 hashes. Authorization codes are single-use and live 60 s; access tokens 1 hour; refresh tokens 30 days, rotated on every use. Reusing an old refresh token or an authorization code revokes the whole grant. Tokens are bound to the audience `<public url>/mcp`, and every token request, refresh included, must name it as `resource`.
 - **MCP sessions** are bound to the grant that opened them; another grant presenting the session id gets 404. Each grant may hold 32 sessions and the server 1,000. When full, a session unused for an hour is ended (its id then answers 404) to make room; otherwise new sessions are refused (429 for the grant, 503 for the server).
 - **Limits on /mcp:** request bodies up to 1 MiB (413 beyond; a 100-order payment import is about 100 KB), initialize requests up to 64 KiB, and 16 requests in progress per grant (429).
@@ -791,5 +794,5 @@ Tests mock HTTP and make no network calls.
 - HTTP sessions receive `notifications/tools/list_changed` only with their next tool call's response: Effect's Streamable HTTP endpoint has no GET event stream. See [Accounts at runtime](#accounts-at-runtime).
 - Admin sessions live in memory and end when the server restarts.
 - A call without the needed scope answers the tool error "You don't have permissions to do that." instead of HTTP 403 `insufficient_scope` (MCP authorization's step-up flow). To widen a grant, remove and re-add the server in the client.
-- MCP authorization 2026-07-28 prefers Client ID Metadata Documents; fio-mcp supports only Dynamic Client Registration because it never fetches URLs.
+- MCP authorization 2026-07-28 prefers Client ID Metadata Documents; fio-mcp supports only Dynamic Client Registration because it never fetches client metadata URLs.
 - Effect's MCP server always sends all four tool annotation hints, so tools that previously omitted `destructiveHint`/`idempotentHint` now state them explicitly (with the same meaning).

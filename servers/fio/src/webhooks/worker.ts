@@ -45,6 +45,7 @@ export function makeWorker(
   accounts: AccountsShape,
   fio: FioApiShape,
   sealing: CacheSealing,
+  pollSeconds = 120,
 ) {
   const pollGroup = Effect.fn("Webhooks.pollGroup")(function* (group: Array<{ sub: Subscription; account: Account }>) {
     const first = group[0];
@@ -82,9 +83,13 @@ export function makeWorker(
 
   const poll = Effect.gen(function* () {
     const current = yield* accounts.list;
+    const now = yield* Clock.currentTimeMillis;
     const groups = new Map<string, Array<{ sub: Subscription; account: Account }>>();
     for (const sub of yield* store.list()) {
       if (!sub.enabled) continue;
+      // Persist failed-poll backoff across restarts. One successful snapshot resets it.
+      const delay = pollSeconds * 1000 * 2 ** Math.min(sub.pollFailures, 5);
+      if (sub.pollFailed && now - sub.lastPoll < delay) continue;
       const account = current.find((a) => belongsTo(sub, a));
       if (!account || !targetFor(targets, account, sub.target)) continue;
       const key = `${sub.fingerprint}:${sub.lastDay}`;
@@ -95,42 +100,48 @@ export function makeWorker(
     yield* Effect.forEach(groups.values(), pollGroup, { concurrency: "unbounded", discard: true });
   });
 
-  // One dispatcher per leased database. Resolve each destination again just
+  // Independent dispatchers prevent a slow destination blocking the others. Resolve each destination again just
   // before POST so queued work cannot outlive a removed account or paused rule.
-  const deliver = Effect.gen(function* () {
-    const current = yield* accounts.list;
-    const active = (yield* store.list())
-      .filter(
-        (sub) =>
-          sub.enabled && current.some((account) => belongsTo(sub, account) && targetFor(targets, account, sub.target)),
-      )
-      .map((sub) => sub.id);
-    for (const item of yield* store.due(yield* Clock.currentTimeMillis, 32, active)) {
-      const sub = (yield* store.list()).find((s) => s.id === item.subscriptionId && s.enabled);
-      if (!sub) continue;
-      const account = (yield* accounts.list).find((a) => belongsTo(sub, a));
-      const target = account && targetFor(targets, account, sub.target);
-      if (!target) continue;
-      const body = item.body.startsWith("v1.")
-        ? Result.getOrNull(openValue(sealing.dataKey, "webhook_deliveries", "body", sub.id, item.id, item.body))
-        : item.body;
-      const success = body ? yield* target.send(body) : false;
-      yield* store.finish(item, success, yield* Clock.currentTimeMillis);
-    }
-  });
-  return { poll, deliver };
+  const dispatchers = targets.map(
+    Effect.fnUntraced(function* (destination: Target) {
+      const current = yield* accounts.list;
+      const active = (yield* store.list())
+        .filter(
+          (sub) =>
+            sub.target === destination.name &&
+            sub.enabled &&
+            current.some((account) => belongsTo(sub, account) && targetFor(targets, account, sub.target)),
+        )
+        .map((sub) => sub.id);
+      for (const item of yield* store.due(yield* Clock.currentTimeMillis, 32, active)) {
+        const sub = (yield* store.list()).find((s) => s.id === item.subscriptionId && s.enabled);
+        if (!sub) continue;
+        const account = (yield* accounts.list).find((a) => belongsTo(sub, a));
+        const target = account && targetFor(targets, account, sub.target);
+        if (target !== destination) continue;
+        const body = item.body.startsWith("v1.")
+          ? Result.getOrNull(openValue(sealing.dataKey, "webhook_deliveries", "body", sub.id, item.id, item.body))
+          : item.body;
+        const success = body ? yield* target.send(body) : false;
+        yield* store.finish(item, success, yield* Clock.currentTimeMillis);
+      }
+    }),
+  );
+  return { poll, pollSeconds, dispatchers };
 }
 
-export const runWorker = Effect.fn("Webhooks.start")(function* ({ poll, deliver }: ReturnType<typeof makeWorker>) {
-  for (const [task, seconds] of [
-    [poll, 30],
-    [deliver, 2],
-  ] as const) {
-    yield* Effect.forkScoped(
+export const runWorker = Effect.fn("Webhooks.start")(function* ({
+  poll,
+  pollSeconds,
+  dispatchers,
+}: ReturnType<typeof makeWorker>) {
+  const repeat = (task: typeof poll, seconds: number) =>
+    Effect.forkScoped(
       task.pipe(
         Effect.catchCause(() => Effect.logError("FIO webhook worker failed. Retrying.")),
         Effect.repeat(Schedule.spaced(`${seconds} seconds`)),
       ),
     );
-  }
+  yield* repeat(poll, pollSeconds);
+  for (const deliver of dispatchers) yield* repeat(deliver, 2);
 });

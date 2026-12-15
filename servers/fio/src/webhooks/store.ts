@@ -31,6 +31,7 @@ export interface Subscription {
   readonly lastPoll: number;
   /** The last poll failed (lastDay was not advanced). */
   readonly pollFailed: boolean;
+  readonly pollFailures: number;
   /** Deliveries still to be attempted. */
   readonly pending: number;
   /** Deliveries given up after MAX_ATTEMPTS failures. */
@@ -62,7 +63,7 @@ interface SubscriptionRow {
   readonly revision: number;
   readonly last_day: string;
   readonly last_poll: number;
-  readonly poll_failed: number;
+  readonly poll_failures: number;
   readonly pending: number;
   readonly dead: number;
 }
@@ -77,7 +78,8 @@ const toSubscription = (row: SubscriptionRow): Subscription => ({
   revision: row.revision,
   lastDay: row.last_day,
   lastPoll: row.last_poll,
-  pollFailed: row.poll_failed === 1,
+  pollFailed: row.poll_failures > 0,
+  pollFailures: row.poll_failures,
   pending: row.pending,
   dead: row.dead,
 });
@@ -102,7 +104,7 @@ export const WEBHOOK_MIGRATIONS = {
         revision INTEGER NOT NULL,
         last_day TEXT NOT NULL,
         last_poll INTEGER NOT NULL,
-        poll_failed INTEGER NOT NULL DEFAULT 0,
+        poll_failures INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL
       )
     `;
@@ -154,7 +156,7 @@ export const makeWebhookStore = Effect.fn("WebhookStore.make")(function* () {
   const list = Effect.fn("WebhookStore.list")(function* () {
     const rows = yield* sql<SubscriptionRow>`
       SELECT s.id, s.account_id, s.fingerprint, s.target, s.filter_json, s.enabled, s.revision,
-             s.last_day, s.last_poll, s.poll_failed,
+             s.last_day, s.last_poll, s.poll_failures,
              (SELECT COUNT(*) FROM fio_webhook_events e WHERE e.subscription_id = s.id AND e.state = 'pending') AS pending,
              (SELECT COUNT(*) FROM fio_webhook_events e WHERE e.subscription_id = s.id AND e.state = 'dead') AS dead
       FROM fio_webhook_subscriptions s
@@ -186,7 +188,7 @@ export const makeWebhookStore = Effect.fn("WebhookStore.make")(function* () {
           revision: 0,
           last_day: day,
           last_poll: now,
-          poll_failed: 0,
+          poll_failures: 0,
           created_at: now,
         })}`;
         for (const part of chunks([...new Set(seen)])) {
@@ -215,6 +217,7 @@ export const makeWebhookStore = Effect.fn("WebhookStore.make")(function* () {
       lastDay: day,
       lastPoll: now,
       pollFailed: false,
+      pollFailures: 0,
       pending: 0,
       dead: 0,
     };
@@ -275,7 +278,7 @@ export const makeWebhookStore = Effect.fn("WebhookStore.make")(function* () {
       Effect.gen(function* () {
         const rows = yield* sql<{ id: string }>`
           UPDATE fio_webhook_subscriptions
-          SET last_day = ${day}, last_poll = ${now}, poll_failed = 0
+          SET last_day = ${day}, last_poll = ${now}, poll_failures = 0
           WHERE id = ${sub.id} AND revision = ${sub.revision}
           RETURNING id
         `;
@@ -303,7 +306,7 @@ export const makeWebhookStore = Effect.fn("WebhookStore.make")(function* () {
   /** Records a failed poll without moving the cursor. False when `sub` is stale. */
   const failed = Effect.fn("WebhookStore.failed")(function* (sub: Subscription, now: number) {
     const rows = yield* sql<{ id: string }>`
-      UPDATE fio_webhook_subscriptions SET last_poll = ${now}, poll_failed = 1
+      UPDATE fio_webhook_subscriptions SET last_poll = ${now}, poll_failures = poll_failures + 1
       WHERE id = ${sub.id} AND revision = ${sub.revision}
       RETURNING id
     `;

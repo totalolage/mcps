@@ -1,52 +1,19 @@
-import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import { G, guardedOutput } from "@mcps/core/mcp/untrusted.js";
-import { Clock, Context, Effect, Layer, Schema } from "effect";
+import { Clock, Effect, Layer, Schema } from "effect";
 import { McpServer, Tool, Toolkit } from "effect/ai";
-import { FetchHttpClient } from "effect/http";
 import { type Account, Accounts } from "../accounts.js";
-import { Database } from "../cache/db.js";
-import { AppConfig } from "../config.js";
-import { CacheError, ConfigError, InvalidInput } from "../errors.js";
+import { CacheError, InvalidInput } from "../errors.js";
 import { FioApi } from "../fio-api.js";
-import { opensDatabase } from "../instance-lease.js";
 import { Redactor } from "../redaction.js";
 import { FilterSchema, testPayload, validFilter } from "../webhooks/model.js";
-import { makeWebhookStore, type WebhookStore } from "../webhooks/store.js";
-import { loadTargets, type Target } from "../webhooks/targets.js";
-import { baseline, belongsTo, makeWorker, runWorker, targetFor } from "../webhooks/worker.js";
+import { type Settings, Webhooks } from "../webhooks/service.js";
+import { baseline, belongsTo, targetFor } from "../webhooks/worker.js";
 import { annotateTool, JsonObject, ToolFailure, toolsForAccounts, withAccount } from "./common.js";
 import { permittedAccount } from "./permissions.js";
 import { BANK_CODE, SYMBOL } from "./untrusted-policy.js";
 
 const database = <A, E>(effect: Effect.Effect<A, E>) =>
   Effect.mapError(effect, () => new CacheError({ operation: "access webhook subscriptions" }));
-
-interface Settings {
-  readonly store: WebhookStore;
-  readonly targets: readonly Target[];
-}
-export class Webhooks extends Context.Service<Webhooks, Settings | null>()("fio/Webhooks") {
-  // Construct once outside the transport, even when no MCP client is connected.
-  static readonly Live = Layer.unwrap(
-    Effect.gen(function* () {
-      const targets = yield* loadTargets.pipe(Effect.provide(Layer.merge(NodeFileSystem.layer, FetchHttpClient.layer)));
-      if (!targets.length) return Layer.succeed(Webhooks, null);
-      const config = yield* AppConfig;
-      if (!opensDatabase(config))
-        return yield* new ConfigError({
-          detail: "Webhook subscriptions require the database lease. Enable FIO_CACHE_ENABLED or HTTP with OAuth.",
-        });
-      return Layer.effect(
-        Webhooks,
-        Effect.gen(function* () {
-          const store = yield* makeWebhookStore();
-          yield* runWorker(makeWorker(store, targets, yield* Accounts, yield* FioApi, config.cache));
-          return { store, targets };
-        }),
-      ).pipe(Layer.provide(Database.Live));
-    }),
-  );
-}
 
 export function makeWebhookToolkit(names: readonly string[]) {
   const make = <const N extends string, F extends Schema.Struct.Fields>(

@@ -18,12 +18,13 @@ import { CACHE_INSTRUCTIONS, CacheToolsLive } from "./mcp/cache-tools.js";
 import { FioToolsLive, SERVER_INSTRUCTIONS } from "./mcp/fio-tools.js";
 import { makePaymentEvents } from "./mcp/payment-events.js";
 import { ConfiguredToolPolicy } from "./mcp/tool-policy.js";
-import { Webhooks, WebhookToolsLive } from "./mcp/webhook-tools.js";
+import { WebhookToolsLive } from "./mcp/webhook-tools.js";
 import { listClientsCommand, resetAdminPasswordCommand, revokeAllTokensCommand, revokeClientCommand } from "./oauth/cli.js";
 import { PaymentControls } from "./payment-controls.js";
 import { RateLimiter } from "./rate-limiter.js";
 import { LoggerLive, RedactorLive } from "./redaction.js";
 import { authFromConfig, TRUSTED_PROXIES_SETTING } from "./transport/auth.js";
+import { Webhooks } from "./webhooks/service.js";
 
 export { CommandFailed, hashPasswordCommand } from "./oauth/cli.js";
 
