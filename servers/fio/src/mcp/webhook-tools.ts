@@ -53,6 +53,12 @@ export function makeWebhookToolkit(names: readonly string[]) {
       bearerToken: Schema.optionalKey(
         Schema.String.annotate({ description: "Optional write-only receiver bearer token, separate from the signing key." }),
       ),
+      signatureScheme: Schema.optionalKey(
+        Schema.Literals(["standard", "stripe"]).annotate({
+          description:
+            "Signature header format. 'standard' (default) is Standard Webhooks v1 ('v1,<base64>') over '<webhook-id>.<webhook-timestamp>.<body>' keyed with the base64-decoded whsec_ bytes. 'stripe' is 't=<unix>,v1=<hex>' over '<unix>.<body>' keyed with the raw UTF-8 bytes of the full whsec_ string.",
+        }),
+      ),
     }),
   );
   const filter = Schema.optionalKey(FilterSchema);

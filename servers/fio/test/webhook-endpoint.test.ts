@@ -135,6 +135,7 @@ describe("webhook endpoints", () => {
   describe("signatureHeaders", () => {
     it("refuses to sign with an invalid key or send a signing key as bearer", () => {
       assert.isUndefined(signatureHeaders("whsec_broken", "d", "{}", 1700000000));
+      assert.isUndefined(signatureHeaders("whsec_broken", "d", "{}", 1700000000, "stripe"));
       assert.isFalse(validEndpoint({ ...ENDPOINT, bearerToken: ENDPOINT.signingSecret }));
     });
     it("matches the Standard Webhooks reference vector", () => {
@@ -153,6 +154,35 @@ describe("webhook endpoints", () => {
         .digest("base64");
       assert.strictEqual(signatureHeaders(SECRET, "d", body, 1700000000)?.["webhook-signature"], `v1,${expected}`);
     });
+
+    it("emits the Stripe-compatible t=<ts>,v1=<hex> signature keyed with the raw whsec_ string", () => {
+      const body = '{"deliveryId":"d","note":"Příliš žluťoučký kůň 💸"}';
+      const expectedHex = createHmac("sha256", Buffer.from(SECRET, "utf8"))
+        .update(Buffer.concat([Buffer.from("1700000000."), Buffer.from(body, "utf8")]))
+        .digest("hex");
+      const headers = signatureHeaders(SECRET, "d", body, 1700000000, "stripe");
+      assert.deepStrictEqual(headers, {
+        "webhook-id": "d",
+        "webhook-timestamp": "1700000000",
+        "webhook-signature": `t=1700000000,v1=${expectedHex}`,
+      });
+      assert.match(headers!["webhook-signature"]!, /^t=1700000000,v1=[0-9a-f]{64}$/);
+    });
+
+    it("stripe signature uses a different key (raw whsec_ string, not the base64 suffix)", () => {
+      const body = '{"deliveryId":"d"}';
+      const rawKeyMac = createHmac("sha256", Buffer.from(SECRET, "utf8"))
+        .update(`1700000000.${body}`, "utf8")
+        .digest("hex");
+      const decodedKeyMac = createHmac("sha256", Buffer.from(SECRET.slice(6), "base64"))
+        .update(`1700000000.${body}`, "utf8")
+        .digest("hex");
+      assert.notStrictEqual(rawKeyMac, decodedKeyMac);
+      assert.strictEqual(
+        signatureHeaders(SECRET, "d", body, 1700000000, "stripe")?.["webhook-signature"],
+        `t=1700000000,v1=${rawKeyMac}`,
+      );
+    });
   });
 
   describe("validEndpoint", () => {
@@ -162,6 +192,15 @@ describe("webhook endpoints", () => {
       assert.isTrue(validEndpoint({ url: "https://hooks.example.com", signingSecret: SECRET, bearerToken: undefined }));
       assert.isTrue(validEndpoint({ url: "https://93.184.215.14/x", signingSecret: SECRET }));
       assert.isTrue(validEndpoint({ url: "https://[2606:2800:21f:cb07:6820:80da:af6b:8b2c]/x", signingSecret: SECRET }));
+    });
+
+    it("accepts a signatureScheme of standard or stripe but rejects others", () => {
+      assert.isTrue(validEndpoint({ ...ENDPOINT, signatureScheme: "standard" }));
+      assert.isTrue(validEndpoint({ ...ENDPOINT, signatureScheme: "stripe" }));
+      assert.isTrue(validEndpoint({ ...ENDPOINT, signatureScheme: undefined }));
+      for (const signatureScheme of ["", "Standard", "STRIPE", "v2", null, 1, {}, []]) {
+        assert.isFalse(validEndpoint({ ...ENDPOINT, signatureScheme }), inspect(signatureScheme));
+      }
     });
 
     it("rejects non-objects, extra keys and wrong types", () => {
@@ -403,6 +442,81 @@ describe("webhook endpoints", () => {
         const lookup = requests[0]!.options.lookup as LookupFunction;
         const result = yield* Effect.promise(() => runLookup(lookup, { all: true }));
         assert.instanceOf(result.error, Error);
+      }),
+    );
+
+    it.effect("signs with Stripe t=<ts>,v1=<hex> when signatureScheme is stripe, preserving the exact body bytes", () =>
+      Effect.gen(function* () {
+        const { transport, requests } = makeTransport(reply(204));
+        const stripeEndpoint: Endpoint = { ...ENDPOINT, signatureScheme: "stripe" };
+        const target = makeEndpointTarget(stripeEndpoint, "client-hook", "main", transport);
+        const body = payload("dlv_stripe", { note: "Žluťoučký kůň 💸" });
+        yield* TestClock.setTime(1_700_000_000_500);
+
+        const result = yield* target.sendDetailed(body);
+        assert.deepStrictEqual(result, { ok: true, status: 204, error: null });
+        assert.strictEqual(requests.length, 1);
+
+        const bytes = Buffer.from(body, "utf8");
+        const [request] = requests;
+        assert.deepStrictEqual(request!.written, bytes);
+
+        const headers = request!.options.headers as Record<string, string>;
+        const expectedHex = createHmac("sha256", Buffer.from(SECRET, "utf8"))
+          .update(Buffer.concat([Buffer.from("1700000000."), bytes]))
+          .digest("hex");
+        assert.strictEqual(headers["webhook-signature"], `t=1700000000,v1=${expectedHex}`);
+        assert.strictEqual(headers["webhook-id"], "dlv_stripe");
+        assert.strictEqual(headers["webhook-timestamp"], "1700000000");
+        assert.strictEqual(headers["idempotency-key"], "dlv_stripe");
+        assert.strictEqual(headers.authorization, `Bearer ${BEARER}`);
+        assert.strictEqual(headers["content-length"], String(bytes.length));
+
+        // Compare across schemes: same body and timestamp must yield different webhook-signature values.
+        const standardHeaders = signatureHeaders(SECRET, "dlv_stripe", body, 1_700_000_000);
+        assert.notStrictEqual(standardHeaders!["webhook-signature"], headers["webhook-signature"]);
+        assert.match(standardHeaders!["webhook-signature"]!, /^v1,/);
+      }),
+    );
+
+    it.effect("defaults to the standard scheme when signatureScheme is omitted or invalid", () =>
+      Effect.gen(function* () {
+        const { transport, requests } = makeTransport(reply(200));
+        const target = makeEndpointTarget(ENDPOINT, "client-hook", "main", transport);
+        yield* TestClock.setTime(1_700_000_000_000);
+        assert.isTrue(yield* target.send(payload("dlv_std")));
+        const headers = requests[0]!.options.headers as Record<string, string>;
+        assert.match(headers["webhook-signature"]!, /^v1,/);
+
+        // An invalid scheme on an unvalidated endpoint stops network access without leaking the URL.
+        const { transport: badTransport, requests: badRequests } = makeTransport(reply(200));
+        const badTarget = makeEndpointTarget(
+          { ...ENDPOINT, signatureScheme: "xyz" } as unknown as Endpoint,
+          "client-hook",
+          "main",
+          badTransport,
+        );
+        const bad = yield* badTarget.sendDetailed(payload("dlv_bad"));
+        assert.deepStrictEqual(bad, { ok: false, status: null, error: "secret_unavailable" });
+        assert.strictEqual(badRequests.length, 0);
+      }),
+    );
+
+    it.effect("stripe scheme uses a fresh timestamp signature per attempt", () =>
+      Effect.gen(function* () {
+        const { transport, requests } = makeTransport(reply(200));
+        const target = makeEndpointTarget({ ...ENDPOINT, signatureScheme: "stripe" }, "client-hook", "main", transport);
+        const body = payload("dlv_retry_stripe");
+        yield* TestClock.setTime(1_700_000_000_000);
+        yield* target.send(body);
+        yield* TestClock.setTime(1_700_000_030_000);
+        yield* target.send(body);
+        const [first, second] = requests.map((request) => request.options.headers as Record<string, string>);
+        assert.strictEqual(first!["webhook-timestamp"], "1700000000");
+        assert.strictEqual(second!["webhook-timestamp"], "1700000030");
+        assert.match(first!["webhook-signature"]!, /^t=1700000000,v1=[0-9a-f]{64}$/);
+        assert.match(second!["webhook-signature"]!, /^t=1700000030,v1=[0-9a-f]{64}$/);
+        assert.notStrictEqual(first!["webhook-signature"], second!["webhook-signature"]);
       }),
     );
 
