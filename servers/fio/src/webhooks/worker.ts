@@ -87,6 +87,8 @@ export function makeWorker(store: WebhookStore, targets: readonly Target[], acco
       const body = openBody(sub.id, item.id, item.body, sealing);
       const result = body ? yield* target.sendDetailed(body) : { ok: false, status: null, error: "payload_unavailable" };
       yield* store.finish(item, result, yield* Clock.currentTimeMillis);
+      // A stalled client endpoint must not spend an entire batch timing out while others wait.
+      if (!destination && !result.ok) break;
     }
   });
   const dispatchers = targets.map(

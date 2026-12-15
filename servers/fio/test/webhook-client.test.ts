@@ -113,3 +113,22 @@ it("rejects unsafe and malformed destination settings without reflecting the cre
       expect(JSON.stringify([result, server.logs])).not.toContain(secret);
   }
 });
+
+it("yields after the first failed send per client endpoint without holding up another queue", async () => {
+  const client = await connect();
+  const store = await server.sql(makeWebhookStore());
+  for (const host of ["slow", "other"]) {
+    const created = await call(client, create, { endpoint: { ...endpoint, url: `https://${host}.example.org` } });
+    expect(created.isError).not.toBe(true);
+  }
+  for (const sub of await server.sql(store.list())) {
+    const events = [1, 2, 3].map((id) => ({ id, body: JSON.stringify({ deliveryId: `${sub.id}:${id}` }) }));
+    await server.sql(store.ingest(sub, events, server.clock.currentTimeMillisUnsafe()));
+  }
+  const request = vi.spyOn(nodeEndpointTransport, "request").mockImplementation(() => {
+    throw new Error("offline");
+  });
+  const worker = makeWorker(store, [], server.accounts(), { encrypt: false, dataKey: DATA_KEY });
+  await server.sql(Effect.all(worker.dispatchers));
+  expect(request.mock.calls.map(([options]) => options.hostname).sort()).toEqual(["other.example.org", "slow.example.org"]);
+});

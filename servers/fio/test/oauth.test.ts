@@ -897,9 +897,12 @@ describe("login and consent pages", () => {
     expect(webhooksBox(flow.html)).not.toBe("");
     expect(webhooksBox(flow.html)).not.toContain("checked");
     expect(webhooksBox(flow.html)).not.toContain("disabled");
-    expect(flow.html).toContain("keep sending matching transactions to a webhook target");
+    const permission = "send full transaction details from the selected accounts to public HTTPS receivers it chooses";
+    expect(flow.html).toContain(permission);
+    expect(flow.html).toContain("keep sending matching transactions after this session ends");
     expect(flow.html).not.toContain("create real batches at FIO");
     const plain = await consentFor("fio:read");
+    expect(plain.html).toContain(permission);
     expect(plain.html).not.toContain("keep sending matching transactions");
     expect(webhooksBox(plain.html)).not.toContain("checked");
   });

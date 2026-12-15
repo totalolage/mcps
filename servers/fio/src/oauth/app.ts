@@ -29,8 +29,8 @@ export const fioOAuthApp: OAuthApp = {
       `<label><input type="checkbox" checked disabled> Read accounts, transactions, statements and the local cache; sync; move the download marker (<code>${SCOPE_READ}</code>, required)</label>
 <label><input type="checkbox" id="payments" name="scope" value="${SCOPE_PAYMENTS}"${ticked(posted, SCOPE_PAYMENTS) ? " checked" : ""}> Preview payment orders and submit them to FIO for signing in Internetbanking (<code>${SCOPE_PAYMENTS}</code>)</label>
 ${requested.includes(SCOPE_PAYMENTS) ? `<p class="warn">The application asks to submit payment orders. They create real batches at FIO that must still be signed in Internetbanking. Tick the box only if you want this.</p>` : ""}
-<label><input type="checkbox" id="webhooks" name="scope" value="${SCOPE_WEBHOOKS}"${ticked(posted, SCOPE_WEBHOOKS) ? " checked" : ""}> Create, change, test and delete transaction subscriptions that forward new transactions of the selected accounts to operator-approved webhook targets (<code>${SCOPE_WEBHOOKS}</code>)</label>
-${requested.includes(SCOPE_WEBHOOKS) ? `<p class="warn">The application asks to set up transaction subscriptions. They keep sending matching transactions to a webhook target after this session ends, until the subscription is deleted or this authorization is revoked or expires. Tick the box only if you want this.</p>` : ""}`,
+<label><input type="checkbox" id="webhooks" name="scope" value="${SCOPE_WEBHOOKS}"${ticked(posted, SCOPE_WEBHOOKS) ? " checked" : ""}> Allow this application to send full transaction details from the selected accounts to public HTTPS receivers it chooses or to configured webhook targets (<code>${SCOPE_WEBHOOKS}</code>)</label>
+${requested.includes(SCOPE_WEBHOOKS) ? `<p class="warn">The application asks to set up transaction subscriptions. They keep sending matching transactions after this session ends, until the subscription is deleted or this authorization is revoked or expires. Tick the box only if you want this.</p>` : ""}`,
     resources: {
       legend: "Accounts",
       field: "account",

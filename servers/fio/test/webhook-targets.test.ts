@@ -266,11 +266,28 @@ describe("webhook targets", () => {
       }),
     );
 
+    it.effect("requires a signing reference separate from the named target bearer", () =>
+      Effect.gen(function* () {
+        for (const signingSecretRef of [undefined, "env:HOOK_SECRET"]) {
+          const target = {
+            name: "hook",
+            url: "https://hooks.example.test/fio",
+            accounts: ["Business"],
+            secretRef: "env:HOOK_SECRET",
+            signingSecretRef,
+          };
+          const message = yield* loadConfigError({ [WEBHOOK_TARGETS_VAR]: JSON.stringify([target]) });
+          assert.include(message, "signingSecretRef");
+        }
+      }),
+    );
+
     it.effect("rejects invalid and duplicate target names without echoing them", () =>
       Effect.gen(function* () {
         const badNames: ReadonlyArray<unknown> = [
           "",
           "   ",
+          "https://reserved.example.org#123",
           "a".repeat(65),
           "bad\nname",
           "bad\u200Bname",
